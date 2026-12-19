@@ -15,9 +15,11 @@ Användning:
     python agentmejl.py attachments 123
     python agentmejl.py --json list
     python agentmejl.py mcp        # MCP-server över stdio, för agenten
+    python agentmejl.py serve      # HTTP-server på localhost, kräver API-nyckel
 
 Inställningar läses från en lokal .env-fil bredvid programmet
-(eller i aktuell mapp). Se .env.example. Lösenordet skrivs aldrig ut.
+(eller i aktuell mapp). Se .env.example. Lösenordet och API-nyckeln
+skrivs aldrig ut.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+import hmac
 import html
 import imaplib
 import json
@@ -36,12 +39,15 @@ import re
 import ssl
 import sys
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 VERSION = "0.1.0"
 DEFAULT_HOST = "imap.one.com"
 DEFAULT_PORT = 993
 DEFAULT_FOLDER = "INBOX"
+DEFAULT_HTTP_PORT = 8765
 ATTACHMENT_DIR = "bilagor"
 
 
@@ -57,6 +63,8 @@ class Config:
     # repr=False så lösenordet aldrig råkar skrivas ut i loggar/felmeddelanden.
     password: str = field(default="", repr=False)
     folder: str = DEFAULT_FOLDER
+    api_key: str = field(default="", repr=False)
+    http_port: int = DEFAULT_HTTP_PORT
 
     def validate(self) -> None:
         missing = []
@@ -68,6 +76,12 @@ class Config:
             raise AgentmejlError(
                 "Saknar inställning i .env: " + ", ".join(missing)
                 + ". Kopiera .env.example till .env och fyll i."
+            )
+
+    def require_api_key(self) -> None:
+        if not self.api_key.strip():
+            raise AgentmejlError(
+                "Saknar AGENTMEJL_API_KEY i .env. Servern startar inte utan nyckel."
             )
 
 
@@ -115,12 +129,21 @@ def load_config(env_path: str | None = None) -> Config:
     except ValueError:
         raise AgentmejlError("IMAP_PORT i .env är inte ett tal.")
 
+    try:
+        http_port = int(get("AGENTMEJL_PORT", str(DEFAULT_HTTP_PORT)))
+    except ValueError:
+        raise AgentmejlError("AGENTMEJL_PORT i .env är inte ett tal.")
+    if not (1 <= http_port <= 65535):
+        raise AgentmejlError("AGENTMEJL_PORT i .env är inte en giltig port.")
+
     config = Config(
         host=get("IMAP_HOST", DEFAULT_HOST),
         port=port,
         username=get("IMAP_USERNAME"),
         password=get("IMAP_PASSWORD"),
         folder=get("IMAP_FOLDER", DEFAULT_FOLDER),
+        api_key=get("AGENTMEJL_API_KEY"),
+        http_port=http_port,
     )
     config.validate()
     return config
@@ -399,6 +422,29 @@ class Mailbox:
             result.append(entry)
         return result
 
+    def list_attachment_info(self, uid: str) -> list[dict]:
+        """Lista bilagor med filnamn och storlek, utan att spara till disk."""
+        msg = parse_message(self._fetch_raw(uid, ""))
+        return [
+            {k: v for k, v in att.items() if not k.startswith("_")}
+            for att in list_attachments(msg)
+        ]
+
+    def get_attachment(self, uid: str, index: int) -> dict:
+        """Hämta en bilaga som base64, utan att spara till disk."""
+        msg = parse_message(self._fetch_raw(uid, ""))
+        attachments = list_attachments(msg)
+        if index < 0 or index >= len(attachments):
+            raise AgentmejlError(f"Hittade ingen bilaga med index {index}.")
+        att = attachments[index]
+        return {
+            "index": att["index"],
+            "filename": att["filename"],
+            "content_type": att["content_type"],
+            "size_bytes": att["size_bytes"],
+            "base64": base64.b64encode(att["_payload"]).decode("ascii"),
+        }
+
 
 # ---------------------------------------------------------------------------
 # MCP-server över stdio (JSON-RPC, bara standardbibliotek)
@@ -531,6 +577,184 @@ def run_mcp(config: Config, stdin=None, stdout=None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# HTTP-server på localhost (nyckelkrav, bara läsning)
+# ---------------------------------------------------------------------------
+
+def extract_bearer_token(header: str | None) -> str:
+    """Plocka ut Bearer-nyckeln. Tom sträng om headern saknas eller är fel."""
+    if not header:
+        return ""
+    parts = header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return ""
+    return parts[1].strip()
+
+
+def api_key_matches(provided: str, expected: str) -> bool:
+    """Jämför nycklar i konstant tid. Använd aldrig vanlig ==."""
+    if not expected:
+        return False
+    return hmac.compare_digest(
+        provided.encode("utf-8"),
+        expected.encode("utf-8"),
+    )
+
+
+def _parse_positive_int(raw: str | None, default: int, name: str) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise AgentmejlError(f"{name} måste vara ett heltal.")
+    if value < 1:
+        raise AgentmejlError(f"{name} måste vara minst 1.")
+    return value
+
+
+def _require_uid(uid: str) -> str:
+    if not uid.isdigit():
+        raise AgentmejlError("Ogiltigt uid.")
+    return uid
+
+
+def handle_http_get(mailbox_factory, path: str, query: dict) -> tuple[int, object]:
+    """Hantera ett autentiserat GET-anrop. Returnerar (status, JSON-värde)."""
+    parts = [p for p in path.split("/") if p]
+
+    def q(name: str) -> str | None:
+        values = query.get(name)
+        if not values:
+            return None
+        return values[0]
+
+    known = (
+        parts == ["check"]
+        or parts == ["list"]
+        or (len(parts) == 2 and parts[0] == "read")
+        or parts == ["search"]
+        or (len(parts) == 2 and parts[0] == "attachments")
+        or (len(parts) == 3 and parts[0] == "attachment")
+    )
+    if not known:
+        return 404, {"error": "not_found"}
+
+    with mailbox_factory() as box:
+        if parts == ["check"]:
+            return 200, box.check()
+        if parts == ["list"]:
+            limit = _parse_positive_int(q("limit"), 10, "limit")
+            return 200, box.list_new(limit)
+        if len(parts) == 2 and parts[0] == "read":
+            return 200, box.read_mail(_require_uid(parts[1]))
+        if parts == ["search"]:
+            text = (q("q") or "").strip()
+            if not text:
+                raise AgentmejlError("Söktexten är tom.")
+            limit = _parse_positive_int(q("limit"), 20, "limit")
+            return 200, box.search_mail(text, limit)
+        if len(parts) == 2 and parts[0] == "attachments":
+            return 200, box.list_attachment_info(_require_uid(parts[1]))
+        uid = _require_uid(parts[1])
+        try:
+            index = int(parts[2])
+        except ValueError:
+            raise AgentmejlError("Ogiltigt bilageindex.")
+        return 200, box.get_attachment(uid, index)
+
+
+def make_http_handler(api_key: str, mailbox_factory):
+    """Bygg en request-handler som kräver Bearer-nyckel på varje anrop."""
+
+    class AgentmejlHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            # Logga bara metod och sökväg — aldrig headers, nyckel eller lösenord.
+            sys.stderr.write("%s %s\n" % (self.command, urlparse(self.path).path))
+
+        def log_error(self, format, *args):
+            return
+
+        def _send_json(self, status: int, value) -> None:
+            body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorized(self) -> bool:
+            provided = extract_bearer_token(self.headers.get("Authorization"))
+            return api_key_matches(provided, api_key)
+
+        def _dispatch(self) -> None:
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            if self.command != "GET":
+                self._send_json(405, {"error": "method_not_allowed"})
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = parse_qs(parsed.query)
+            try:
+                status, value = handle_http_get(mailbox_factory, path, query)
+                self._send_json(status, value)
+            except AgentmejlError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception:
+                self._send_json(500, {"error": "internal_error"})
+
+        def do_GET(self):
+            self._dispatch()
+
+        def do_POST(self):
+            self._dispatch()
+
+        def do_PUT(self):
+            self._dispatch()
+
+        def do_DELETE(self):
+            self._dispatch()
+
+        def do_PATCH(self):
+            self._dispatch()
+
+        def do_HEAD(self):
+            self._dispatch()
+
+    return AgentmejlHandler
+
+
+def make_http_server(config: Config, mailbox_factory=None,
+                     host: str = "127.0.0.1", port: int | None = None):
+    """Skapa HTTP-servern. Vägrar starta om API-nyckeln saknas."""
+    config.require_api_key()
+    bind_port = config.http_port if port is None else port
+    factory = mailbox_factory or (lambda: Mailbox(config))
+    handler = make_http_handler(config.api_key, factory)
+    try:
+        return ThreadingHTTPServer((host, bind_port), handler)
+    except OSError as exc:
+        raise AgentmejlError(
+            f"Kunde inte starta HTTP-servern på {host}:{bind_port} "
+            f"({exc.__class__.__name__})."
+        )
+
+
+def run_http(config: Config, mailbox_factory=None) -> None:
+    server = make_http_server(config, mailbox_factory=mailbox_factory)
+    host, port = server.server_address[:2]
+    print(f"agentmejl HTTP lyssnar på http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
 # Kommandorad
 # ---------------------------------------------------------------------------
 
@@ -591,12 +815,16 @@ def main(argv: list[str] | None = None) -> int:
     p_att.add_argument("--out", default=ATTACHMENT_DIR, help="mapp att spara i")
 
     sub.add_parser("mcp", help="kör som MCP-server över stdio")
+    sub.add_parser("serve", help="kör HTTP-server på localhost (kräver API-nyckel)")
 
     args = parser.parse_args(argv)
     try:
         config = load_config(args.env)
         if args.command == "mcp":
             run_mcp(config)
+            return 0
+        if args.command == "serve":
+            run_http(config)
             return 0
         with Mailbox(config) as box:
             if args.command == "check":

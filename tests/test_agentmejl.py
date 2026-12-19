@@ -4,9 +4,12 @@ import base64
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -177,6 +180,112 @@ class McpTests(unittest.TestCase):
         resp = agentmejl.handle_mcp_message(self.factory, {
             "jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertIsNone(resp)
+
+
+class HttpTests(unittest.TestCase):
+    API_KEY = "test-nyckel-åäö-123"
+
+    def setUp(self):
+        self.box, self.fake = make_box({
+            "1": make_message(subject="Första"),
+            "2": make_message(subject="Andra", attachment=("rapport.txt", b"abc")),
+            "3": make_message(subject="Tredje åäö", inline_image=True),
+        })
+        self.config = Config(
+            username="marley@zoloread.com",
+            password="hemligt",
+            api_key=self.API_KEY,
+            http_port=0,
+        )
+        factory = lambda: Mailbox(self.config, connection=self.fake)  # noqa: E731
+        self.server = agentmejl.make_http_server(
+            self.config, mailbox_factory=factory, host="127.0.0.1", port=0)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def _request(self, path, key=None, method="GET"):
+        headers = {}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+        req = Request(self._url(path), headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8")
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError:
+                payload = {"raw": body}
+            return exc.code, payload
+
+    def test_server_refuses_to_start_without_key(self):
+        config = Config(username="x@y.se", password="hemligt", api_key="")
+        with self.assertRaises(agentmejl.AgentmejlError) as ctx:
+            agentmejl.make_http_server(config, port=0)
+        self.assertIn("AGENTMEJL_API_KEY", str(ctx.exception))
+        self.assertNotIn("hemligt", str(ctx.exception))
+
+    def test_401_without_key(self):
+        status, payload = self._request("/list")
+        self.assertEqual(status, 401)
+        self.assertEqual(payload, {"error": "unauthorized"})
+        self.assertNotIn("Första", json.dumps(payload, ensure_ascii=False))
+
+    def test_401_with_wrong_key(self):
+        status, payload = self._request("/list", key="fel-nyckel")
+        self.assertEqual(status, 401)
+        self.assertEqual(payload, {"error": "unauthorized"})
+        self.assertNotIn(self.API_KEY, json.dumps(payload))
+
+    def test_200_with_right_key(self):
+        status, payload = self._request("/check", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["messages"], 3)
+        self.assertNotIn("hemligt", json.dumps(payload))
+        self.assertNotIn(self.API_KEY, json.dumps(payload))
+
+    def test_list_returns_json(self):
+        status, payload = self._request("/list?limit=2", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["subject"] for m in payload], ["Tredje åäö", "Andra"])
+        self.assertEqual([m["uid"] for m in payload], ["3", "2"])
+        self.assertTrue(self.fake.selected_readonly)
+        self.assertTrue(all("BODY.PEEK" in q for q in self.fake.fetch_queries))
+
+    def test_attachments_list_does_not_write_disk(self):
+        status, payload = self._request("/attachments/2", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["filename"], "rapport.txt")
+        self.assertEqual(payload[0]["size_bytes"], 3)
+        self.assertNotIn("base64", payload[0])
+        self.assertFalse(Path("bilagor").exists())
+
+    def test_attachment_download_includes_inline_image(self):
+        status, listed = self._request("/attachments/3", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        names = [a["filename"] for a in listed]
+        self.assertIn("slutbild.jpg", names)
+        index = names.index("slutbild.jpg")
+        status, payload = self._request(f"/attachment/3/{index}", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["filename"], "slutbild.jpg")
+        self.assertEqual(base64.b64decode(payload["base64"]),
+                         b"\xff\xd8\xff\xe0fake-jpeg")
+
+    def test_api_key_not_in_repr(self):
+        self.assertNotIn(self.API_KEY, repr(self.config))
+        self.assertNotIn("hemligt", repr(self.config))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ def make_message(subject="Hej Björn, ägget är klart", body="Återkommer i mor
                  attachment=None, inline_image=False, message_id=None):
     msg = EmailMessage()
     msg["From"] = "Björn Berglund <bjorn@example.se>"
-    msg["To"] = "marley@zoloread.com"
+    msg["To"] = "agent@example.com"
     msg["Subject"] = subject
     msg["Date"] = "Sat, 19 Dec 2026 08:36:00 +0100"
     if message_id:
@@ -193,7 +193,7 @@ class FakeSMTP:
 
 def make_box(messages):
     fake = FakeIMAP(messages)
-    config = Config(username="marley@zoloread.com", password="hemligt")
+    config = Config(username="agent@example.com", password="hemligt")
     return Mailbox(config, connection=fake), fake
 
 
@@ -260,9 +260,9 @@ class ConfigTests(unittest.TestCase):
     def test_parse_env(self):
         values = agentmejl.parse_env_text(
             "# kommentar\nIMAP_HOST=imap.one.com\n"
-            'IMAP_USERNAME="marley@zoloread.com"\nIMAP_PASSWORD=abc=def\n\n')
+            'IMAP_USERNAME="agent@example.com"\nIMAP_PASSWORD=abc=def\n\n')
         self.assertEqual(values["IMAP_HOST"], "imap.one.com")
-        self.assertEqual(values["IMAP_USERNAME"], "marley@zoloread.com")
+        self.assertEqual(values["IMAP_USERNAME"], "agent@example.com")
         self.assertEqual(values["IMAP_PASSWORD"], "abc=def")
 
     def test_password_not_in_repr(self):
@@ -272,33 +272,33 @@ class ConfigTests(unittest.TestCase):
     def test_legacy_env_is_default_mailbox(self):
         boxes = agentmejl._load_mailboxes(lambda key, default="": {
             "IMAP_HOST": "imap.one.com",
-            "IMAP_USERNAME": "marley@zoloread.com",
+            "IMAP_USERNAME": "agent@example.com",
             "IMAP_PASSWORD": "hemligt",
         }.get(key, default))
         self.assertEqual(len(boxes), 1)
         self.assertEqual(boxes[0].name, "default")
-        self.assertEqual(boxes[0].username, "marley@zoloread.com")
+        self.assertEqual(boxes[0].username, "agent@example.com")
         self.assertEqual(boxes[0].smtp_host, "send.one.com")
 
     def test_numbered_mailboxes(self):
         values = {
             "MAILBOX_1_NAME": "zoloread",
             "MAILBOX_1_HOST": "imap.one.com",
-            "MAILBOX_1_USER": "marley@zoloread.com",
+            "MAILBOX_1_USER": "agent@example.com",
             "MAILBOX_1_PASS": "hemligt1",
             "MAILBOX_2_NAME": "4days",
             "MAILBOX_2_HOST": "imap.one.com",
-            "MAILBOX_2_USER": "mikael@4days.ai",
+            "MAILBOX_2_USER": "annan@example.com",
             "MAILBOX_2_PASS": "hemligt2",
         }
         boxes = agentmejl._load_mailboxes(lambda key, default="": values.get(key, default))
         self.assertEqual([b.name for b in boxes], ["zoloread", "4days"])
-        self.assertEqual(boxes[1].username, "mikael@4days.ai")
+        self.assertEqual(boxes[1].username, "annan@example.com")
         public = Config(mailboxes=boxes).public_mailboxes()
         dumped = json.dumps(public)
         self.assertNotIn("hemligt1", dumped)
         self.assertNotIn("hemligt2", dumped)
-        self.assertEqual(public[0]["address"], "marley@zoloread.com")
+        self.assertEqual(public[0]["address"], "agent@example.com")
 
 
 class McpTests(unittest.TestCase):
@@ -341,7 +341,7 @@ class HttpTests(unittest.TestCase):
             "3": make_message(subject="Tredje åäö", inline_image=True),
         })
         self.config = Config(
-            username="marley@zoloread.com",
+            username="agent@example.com",
             password="hemligt",
             api_key=self.API_KEY,
             http_port=0,
@@ -467,7 +467,7 @@ class HttpTests(unittest.TestCase):
         status, payload = self._request("/mailboxes", key=self.API_KEY)
         self.assertEqual(status, 200)
         self.assertEqual(payload[0]["name"], "default")
-        self.assertEqual(payload[0]["address"], "marley@zoloread.com")
+        self.assertEqual(payload[0]["address"], "agent@example.com")
         dumped = json.dumps(payload)
         self.assertNotIn("hemligt", dumped)
         self.assertNotIn(self.API_KEY, dumped)
@@ -478,15 +478,15 @@ class MailboxHttpTests(unittest.TestCase):
 
     def setUp(self):
         self.fake_one = FakeIMAP({
-            "1": make_message(subject="Från zoloread", message_id="<orig@zoloread.com>"),
+            "1": make_message(subject="Från zoloread", message_id="<orig@example.com>"),
         })
         self.fake_two = FakeIMAP({
             "9": make_message(subject="Från 4days"),
         })
         self.box_one = Config(
-            name="zoloread", username="marley@zoloread.com", password="hemligt1")
+            name="zoloread", username="agent@example.com", password="hemligt1")
         self.box_two = Config(
-            name="4days", username="mikael@4days.ai", password="hemligt2")
+            name="4days", username="annan@example.com", password="hemligt2")
         self.config = Config(
             username=self.box_one.username,
             password=self.box_one.password,
@@ -560,7 +560,7 @@ class MailboxHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(
             [(m["name"], m["address"]) for m in payload],
-            [("zoloread", "marley@zoloread.com"), ("4days", "mikael@4days.ai")],
+            [("zoloread", "agent@example.com"), ("4days", "annan@example.com")],
         )
         dumped = json.dumps(payload)
         self.assertNotIn("hemligt1", dumped)
@@ -606,10 +606,10 @@ class SendHttpTests(unittest.TestCase):
 
     def setUp(self):
         self.fake = FakeIMAP({
-            "1": make_message(subject="Fråga om ägget", message_id="<orig@zoloread.com>"),
+            "1": make_message(subject="Fråga om ägget", message_id="<orig@example.com>"),
         })
         self.config = Config(
-            username="marley@zoloread.com",
+            username="agent@example.com",
             password="hemligt",
             api_key=self.API_KEY,
             http_port=0,
@@ -663,13 +663,13 @@ class SendHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["subject"], "Re: Fråga om ägget")
-        self.assertEqual(payload["in_reply_to"], "<orig@zoloread.com>")
-        self.assertIn("<orig@zoloread.com>", payload["references"])
+        self.assertEqual(payload["in_reply_to"], "<orig@example.com>")
+        self.assertIn("<orig@example.com>", payload["references"])
         self.assertTrue(payload["saved_to_sent"])
         self.assertEqual(len(self.smtp.sent), 1)
         sent = self.smtp.sent[0]
-        self.assertEqual(sent["In-Reply-To"], "<orig@zoloread.com>")
-        self.assertIn("<orig@zoloread.com>", sent["References"])
+        self.assertEqual(sent["In-Reply-To"], "<orig@example.com>")
+        self.assertIn("<orig@example.com>", sent["References"])
         self.assertEqual(sent["Subject"], "Re: Fråga om ägget")
         self.assertEqual(self.fake.appended[0]["folder"], "Sent")
         dumped = json.dumps(payload)
@@ -706,7 +706,7 @@ class FolderMarkMoveTests(unittest.TestCase):
         )
         self.fake.utf8_enabled = True
         self.config = Config(
-            username="marley@zoloread.com",
+            username="agent@example.com",
             password="hemligt",
             api_key=self.API_KEY,
             http_port=0,
@@ -828,12 +828,12 @@ class FolderMarkMoveTests(unittest.TestCase):
         status, drafts = self._request("/list?folder=Drafts", key=self.API_KEY)
         self.assertEqual(status, 200)
         self.assertEqual(drafts[0]["subject"], "Utkast med bilaga")
-        self.assertIn("marley@zoloread.com", drafts[0]["from"])
+        self.assertIn("agent@example.com", drafts[0]["from"])
         status, draft_mail = self._request("/read/" + drafts[0]["uid"] + "?folder=Drafts",
                                            key=self.API_KEY)
         self.assertEqual(status, 200)
         self.assertEqual(draft_mail["subject"], "Utkast med bilaga")
-        self.assertIn("marley@zoloread.com", draft_mail["from"])
+        self.assertIn("agent@example.com", draft_mail["from"])
         self.assertIn("Se bilagan", draft_mail["body"])
         status, payload = self._request("/send", key=self.API_KEY, method="POST", payload={
             "to": "kund@example.se",

@@ -691,10 +691,18 @@ class Mailbox:
     def append_message(self, folder: str, raw: bytes, flags: str = "") -> None:
         conn = self.connect()
         flag_text = f"({flags})" if flags else None
+        # imaplib sveper in APPEND i "UTF8 (...)" efter ENABLE UTF8=ACCEPT.
+        # one.com sparar då prefixet i själva mejlet, så From/Subject försvinner.
+        utf8 = bool(getattr(conn, "utf8_enabled", False))
         try:
+            if utf8:
+                conn.utf8_enabled = False
             status, _ = conn.append(folder, flag_text, None, raw)
         except imaplib.IMAP4.error:
             raise AgentmejlError(f"Kunde inte spara mejlet i {folder}.")
+        finally:
+            if utf8:
+                conn.utf8_enabled = True
         if status != "OK":
             raise AgentmejlError(f"Kunde inte spara mejlet i {folder}.")
 

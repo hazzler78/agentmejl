@@ -55,6 +55,7 @@ class FakeIMAP:
         self.created = []
         self.moved = []
         self.next_uid = max([int(uid) for uid in messages] or [0]) + 1
+        self.utf8_enabled = False
 
     def select(self, folder, readonly=False):
         name = folder.strip('"')
@@ -160,7 +161,15 @@ class FakeIMAP:
 
     def append(self, folder, flags, date_time, raw):
         name = folder.strip('"')
-        self.appended.append({"folder": name, "flags": flags, "raw": raw})
+        stored = raw
+        if self.utf8_enabled:
+            stored = b"UTF8 (" + raw + b")"
+        self.appended.append({"folder": name, "flags": flags, "raw": stored})
+        new_uid = str(self.next_uid)
+        self.next_uid += 1
+        self.folder_messages.setdefault(name, {})[new_uid] = stored
+        if name not in self.folders:
+            self.folders.append(name)
         return "OK", [b"APPEND completed"]
 
     def logout(self):
@@ -695,6 +704,7 @@ class FolderMarkMoveTests(unittest.TestCase):
             folder_messages={"INBOX": inbox, "Sent": sent, "Drafts": {}},
             flags={"1": set(), "2": {"\\Seen"}, "8": {"\\Seen"}},
         )
+        self.fake.utf8_enabled = True
         self.config = Config(
             username="marley@zoloread.com",
             password="hemligt",
@@ -812,8 +822,19 @@ class FolderMarkMoveTests(unittest.TestCase):
         })
         self.assertEqual(status, 200)
         raw = self.fake.appended[0]["raw"]
+        self.assertFalse(raw.startswith(b"UTF8 ("))
         self.assertIn(b"hemlig.txt", raw)
         self.assertNotIn(b"../hemlig.txt", raw)
+        status, drafts = self._request("/list?folder=Drafts", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(drafts[0]["subject"], "Utkast med bilaga")
+        self.assertIn("marley@zoloread.com", drafts[0]["from"])
+        status, draft_mail = self._request("/read/" + drafts[0]["uid"] + "?folder=Drafts",
+                                           key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(draft_mail["subject"], "Utkast med bilaga")
+        self.assertIn("marley@zoloread.com", draft_mail["from"])
+        self.assertIn("Se bilagan", draft_mail["body"])
         status, payload = self._request("/send", key=self.API_KEY, method="POST", payload={
             "to": "kund@example.se",
             "subject": "Skick med bilaga",

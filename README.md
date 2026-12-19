@@ -4,13 +4,13 @@ En liten brygga mellan en AI-agent och din vanliga mejl.
 
 Agenter kan läsa Gmail och Outlook direkt, men mejl på egen domän hos ett
 webbhotell (one.com, Loopia och liknande) når de bara genom att klicka runt
-i en webbläsare. agentmejl kör på din egen dator, pratar IMAP med
+i en webbläsare. agentmejl kör på din egen dator, pratar IMAP och SMTP med
 webbhotellet och ger agenten enkla verktyg: kolla inkorgen, läsa mejl,
-söka och hämta bilagor.
+söka, hämta bilagor, spara utkast och — när du själv slår på det — skicka.
 
-**Version 1 är bara läsning.** Programmet kan inte skicka, radera eller
-markera mejl som lästa. Det öppnar brevlådan skrivskyddat och hämtar
-mejl med `BODY.PEEK`, så ingenting ändras i brevlådan.
+Läsning öppnar brevlådan skrivskyddat och hämtar mejl med `BODY.PEEK`,
+så inkorgen markeras inte som läst. Skickande kräver både API-nyckel och
+`AGENTMEJL_ALLOW_SEND=true`. Standard är att skickande är avstängt.
 
 Lösenordet ligger i en lokal `.env`-fil på din dator. Det lämnar aldrig
 datorn, skrivs aldrig ut och hamnar aldrig i GitHub.
@@ -48,7 +48,21 @@ notepad .env
 
 Fyll i `IMAP_USERNAME` (din mejladress) och `IMAP_PASSWORD` (ditt
 mejllösenord). För one.com är `IMAP_HOST=imap.one.com` och
-`IMAP_PORT=993` redan rätt ifyllda.
+`IMAP_PORT=993` redan rätt ifyllda. En gammal `.env` utan numrerade
+brevlådor fungerar som brevlådan `default`.
+
+Flera brevlådor läggs in som block:
+
+```env
+MAILBOX_1_NAME=zoloread
+MAILBOX_1_HOST=imap.one.com
+MAILBOX_1_USER=marley@zoloread.com
+MAILBOX_1_PASS=...
+MAILBOX_2_NAME=4days
+MAILBOX_2_HOST=imap.one.com
+MAILBOX_2_USER=mikael@4days.ai
+MAILBOX_2_PASS=...
+```
 
 Tips: om webbhotellet låter dig skapa ett särskilt app-lösenord för mejl,
 använd det i stället för huvudlösenordet. Då kan du stänga av just den
@@ -72,6 +86,8 @@ python agentmejl.py read 123             # läs mejlet med uid 123 (numret från
 python agentmejl.py search Björn         # sök mejl som innehåller ordet
 python agentmejl.py attachments 123      # spara bilagor till mappen bilagor\
 python agentmejl.py --json list          # samma svar som JSON, för agenten
+python agentmejl.py mailboxes            # namn och adresser, aldrig lösenord
+python agentmejl.py --mailbox 4days list # välj brevlåda; utan flagga används den första
 ```
 
 Bilagor sparas i mappen `bilagor` bredvid programmet. Även inbäddade
@@ -112,26 +128,61 @@ python agentmejl.py serve
 3. Öppna en tunnel när agenten sitter på en annan dator:
 
 ```powershell
-ngrok http 8765
+ngrok http --url=evolving-factual-dodo.ngrok-free.app 8765
 ```
+
+Den permanenta adressen är då
+`https://evolving-factual-dodo.ngrok-free.app`.
+
+Vill du att servern och ngrok startar själva när Windows loggar in:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\service\install_autostart.ps1
+```
+
+Då startar `agentmejl serve` och ngrok mot den permanenta adressen dolt
+vid inloggning. En watchdog kollar var femte minut och startar om dem
+om de dött. Adressen skrivs också till `service\logs\ngrok-url.txt`.
 
 Varje anrop måste ha headern `Authorization: Bearer <nyckel>`.
 Fel eller saknad nyckel ger `401` och inget mer.
 
-Alla endpoints är GET och svarar JSON:
+Alla endpoints svarar JSON. Läsning är GET. Skick och utkast är POST.
+Varje anrop kan välja brevlåda med `?mailbox=<namn>`. Utan parametern
+används den första brevlådan. Okänt namn ger `404`.
 
 ```text
-GET /check
-GET /list?limit=10
-GET /read/<uid>
-GET /search?q=text
-GET /attachments/<uid>
-GET /attachment/<uid>/<index>
+GET  /mailboxes
+GET  /check
+GET  /list?limit=10
+GET  /read/<uid>
+GET  /search?q=text
+GET  /attachments/<uid>
+GET  /attachment/<uid>/<index>
+POST /send
+POST /draft
 ```
 
+`/mailboxes` listar namn och adresser, aldrig lösenord.
 `/attachments/<uid>` listar filnamn och storlek utan att spara till
 disk. `/attachment/<uid>/<index>` returnerar en bilaga som base64,
 även inbäddade bilder. Index börjar på 0.
+
+`POST /send` och `POST /draft` tar JSON:
+
+```json
+{"mailbox": "zoloread", "to": "kund@example.se", "subject": "Hej", "text": "Brödtext", "reply_to_uid": "43"}
+```
+
+`mailbox` och `reply_to_uid` är valfria. Vid svar sätts `In-Reply-To`
+och `References` från originalmejlet, och ämnet får `Re:` om det saknas.
+`/draft` sparar i IMAP-mappen Drafts. `/send` skickar via
+`send.one.com` (port 465 SSL, annars 587 STARTTLS) och sparar en kopia
+i Sent.
+
+`/send` kräver `AGENTMEJL_ALLOW_SEND=true`. Är värdet `false` blir
+svaret `403`. Högst 20 skickade mejl per timme och brevlåda; över det
+`429`.
 
 Exempel lokalt:
 
@@ -144,11 +195,12 @@ GitHub, loggar eller felrapporter.
 
 ## Säkerhet
 
-- Bara läsning i v1: inget skickande, ingen radering, ingen
-  läsmarkering. Brevlådan öppnas skrivskyddat (`readonly`) och mejl
-  hämtas med `BODY.PEEK`. HTTP-läget har inga endpoints som ändrar
-  något i brevlådan.
-- Bara krypterad anslutning (SSL, port 993).
+- Läsning är skrivskyddad: brevlådan öppnas med `readonly` och mejl
+  hämtas med `BODY.PEEK`. Ingen radering.
+- Skickande kräver samma API-nyckel som allt annat, och dessutom
+  `AGENTMEJL_ALLOW_SEND=true` i `.env`. Standard är `false`.
+- Högst 20 skickade mejl per timme och brevlåda.
+- Krypterad IMAP (SSL, port 993) och SMTP (SSL 465 eller STARTTLS 587).
 - Lösenordet och API-nyckeln finns bara i `.env` på din dator. `.env`
   står i `.gitignore`, så de följer aldrig med till GitHub. Programmet
   skriver aldrig ut dem, inte ens i felmeddelanden.
@@ -163,13 +215,7 @@ GitHub, loggar eller felrapporter.
 python -m unittest discover -s tests -v
 ```
 
-Testerna kör mot en fejkad IMAP-anslutning, så de behöver varken nätverk
+Testerna kör mot fejkad IMAP och SMTP, så de behöver varken nätverk
 eller lösenord. De täcker bland annat svenska tecken (å, ä, ö) i ämne och
-text, bilagor, inbäddade bilder, MCP-verktygen och HTTP-läget med
-nyckelkrav.
-
-## Nästa steg (inte byggt än)
-
-- Skickande via SMTP, alltid med människans godkännande av exakt text
-  före sändning.
-- Flera brevlådor.
+text, bilagor, inbäddade bilder, MCP-verktygen, HTTP-läget med
+nyckelkrav, flera brevlådor, utkast, skickspärren och timgränsen.

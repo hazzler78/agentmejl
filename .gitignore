@@ -4,6 +4,9 @@
 # Nedladdade bilagor
 bilagor/
 
+# Autostart-loggar och aktuell ngrok-adress
+service/logs/
+
 # Python
 __pycache__/
 *.pyc

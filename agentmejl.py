@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """agentmejl — en liten brygga mellan en AI-agent och en vanlig IMAP-brevlåda.
 
-Version 1 är bara läsning: lista, läsa, söka och hämta bilagor.
-Programmet kan aldrig skicka, radera eller markera mejl som lästa
-(det öppnar brevlådan skrivskyddat och använder BODY.PEEK).
+Läser en eller flera brevlådor: lista, läsa, söka och hämta bilagor.
+Läsning öppnar brevlådan skrivskyddat och använder BODY.PEEK.
+Skickande och utkast kräver API-nyckel. Skickande kräver dessutom
+AGENTMEJL_ALLOW_SEND=true.
 
 Bara Pythons standardbibliotek — inga pip-installationer behövs.
 
@@ -14,6 +15,7 @@ Användning:
     python agentmejl.py search Björn
     python agentmejl.py attachments 123
     python agentmejl.py --json list
+    python agentmejl.py --mailbox default list
     python agentmejl.py mcp        # MCP-server över stdio, för agenten
     python agentmejl.py serve      # HTTP-server på localhost, kräver API-nyckel
 
@@ -33,12 +35,17 @@ import email.utils
 import hmac
 import html
 import imaplib
+import inspect
 import json
 import os
 import re
+import smtplib
 import ssl
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -47,8 +54,14 @@ VERSION = "0.1.0"
 DEFAULT_HOST = "imap.one.com"
 DEFAULT_PORT = 993
 DEFAULT_FOLDER = "INBOX"
+DEFAULT_SMTP_HOST = "send.one.com"
+DEFAULT_SMTP_PORT = 465
+DEFAULT_SMTP_FALLBACK_PORT = 587
 DEFAULT_HTTP_PORT = 8765
 ATTACHMENT_DIR = "bilagor"
+SEND_LIMIT_PER_HOUR = 20
+DRAFT_FOLDER_NAMES = ("Drafts", "Draft", "INBOX.Drafts", "Utkast")
+SENT_FOLDER_NAMES = ("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Skickat")
 
 
 # ---------------------------------------------------------------------------
@@ -65,13 +78,21 @@ class Config:
     folder: str = DEFAULT_FOLDER
     api_key: str = field(default="", repr=False)
     http_port: int = DEFAULT_HTTP_PORT
+    name: str = "default"
+    smtp_host: str = DEFAULT_SMTP_HOST
+    smtp_port: int = DEFAULT_SMTP_PORT
+    allow_send: bool = False
+    mailboxes: list = field(default_factory=list)
 
     def validate(self) -> None:
+        boxes = self.mailboxes or [self]
         missing = []
-        if not self.username:
-            missing.append("IMAP_USERNAME")
-        if not self.password:
-            missing.append("IMAP_PASSWORD")
+        for box in boxes:
+            label = getattr(box, "name", "default")
+            if not box.username:
+                missing.append(f"{label}: USER")
+            if not box.password:
+                missing.append(f"{label}: PASS")
         if missing:
             raise AgentmejlError(
                 "Saknar inställning i .env: " + ", ".join(missing)
@@ -84,9 +105,42 @@ class Config:
                 "Saknar AGENTMEJL_API_KEY i .env. Servern startar inte utan nyckel."
             )
 
+    def mailbox_list(self) -> list:
+        return list(self.mailboxes) if self.mailboxes else [self]
+
+    def resolve_mailbox(self, name: str | None):
+        boxes = self.mailbox_list()
+        if not name:
+            return boxes[0]
+        wanted = name.strip()
+        for box in boxes:
+            if box.name == wanted:
+                return box
+        raise MailboxNotFound(f"Okänd brevlåda: {wanted}")
+
+    def public_mailboxes(self) -> list[dict]:
+        return [
+            {"name": box.name, "address": box.username, "host": box.host}
+            for box in self.mailbox_list()
+        ]
+
 
 class AgentmejlError(Exception):
     """Fel som kan visas för användaren utan att läcka hemligheter."""
+
+    status = 400
+
+
+class MailboxNotFound(AgentmejlError):
+    status = 404
+
+
+class SendDisabled(AgentmejlError):
+    status = 403
+
+
+class RateLimited(AgentmejlError):
+    status = 429
 
 
 def parse_env_text(text: str) -> dict:
@@ -136,17 +190,79 @@ def load_config(env_path: str | None = None) -> Config:
     if not (1 <= http_port <= 65535):
         raise AgentmejlError("AGENTMEJL_PORT i .env är inte en giltig port.")
 
+    allow_send = get("AGENTMEJL_ALLOW_SEND", "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    mailboxes = _load_mailboxes(get)
+    first = mailboxes[0]
     config = Config(
-        host=get("IMAP_HOST", DEFAULT_HOST),
-        port=port,
-        username=get("IMAP_USERNAME"),
-        password=get("IMAP_PASSWORD"),
-        folder=get("IMAP_FOLDER", DEFAULT_FOLDER),
+        host=first.host,
+        port=first.port,
+        username=first.username,
+        password=first.password,
+        folder=first.folder,
         api_key=get("AGENTMEJL_API_KEY"),
         http_port=http_port,
+        name=first.name,
+        smtp_host=first.smtp_host,
+        smtp_port=first.smtp_port,
+        allow_send=allow_send,
+        mailboxes=mailboxes,
     )
     config.validate()
     return config
+
+
+def _parse_bool_port(raw: str, label: str, default: int) -> int:
+    if not raw:
+        return default
+    try:
+        port = int(raw)
+    except ValueError:
+        raise AgentmejlError(f"{label} i .env är inte ett tal.")
+    if not (1 <= port <= 65535):
+        raise AgentmejlError(f"{label} i .env är inte en giltig port.")
+    return port
+
+
+def _load_mailboxes(get) -> list:
+    numbered = []
+    index = 1
+    while True:
+        prefix = f"MAILBOX_{index}_"
+        user = get(prefix + "USER") or get(prefix + "USERNAME")
+        password = get(prefix + "PASS") or get(prefix + "PASSWORD")
+        name = get(prefix + "NAME")
+        host = get(prefix + "HOST")
+        if not any([user, password, name, host, get(prefix + "PORT")]):
+            break
+        numbered.append(Config(
+            name=name or f"mailbox{index}",
+            host=host or DEFAULT_HOST,
+            port=_parse_bool_port(get(prefix + "PORT"), prefix + "PORT", DEFAULT_PORT),
+            username=user,
+            password=password,
+            folder=get(prefix + "FOLDER", DEFAULT_FOLDER) or DEFAULT_FOLDER,
+            smtp_host=get(prefix + "SMTP_HOST", DEFAULT_SMTP_HOST) or DEFAULT_SMTP_HOST,
+            smtp_port=_parse_bool_port(
+                get(prefix + "SMTP_PORT"), prefix + "SMTP_PORT", DEFAULT_SMTP_PORT
+            ),
+        ))
+        index += 1
+        if index > 50:
+            break
+    if numbered:
+        return numbered
+    return [Config(
+        name="default",
+        host=get("IMAP_HOST", DEFAULT_HOST),
+        port=_parse_bool_port(get("IMAP_PORT"), "IMAP_PORT", DEFAULT_PORT),
+        username=get("IMAP_USERNAME"),
+        password=get("IMAP_PASSWORD"),
+        folder=get("IMAP_FOLDER", DEFAULT_FOLDER) or DEFAULT_FOLDER,
+        smtp_host=get("SMTP_HOST", DEFAULT_SMTP_HOST) or DEFAULT_SMTP_HOST,
+        smtp_port=_parse_bool_port(get("SMTP_PORT"), "SMTP_PORT", DEFAULT_SMTP_PORT),
+    )]
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +602,256 @@ class Mailbox:
             "base64": base64.b64encode(att["_payload"]).decode("ascii"),
         }
 
+    def list_folder_names(self) -> list[str]:
+        conn = self.connect()
+        status, data = conn.list()
+        if status != "OK" or not data:
+            return []
+        names = []
+        for item in data:
+            if not item:
+                continue
+            text = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
+            match = re.search(r'\)\s+(?:"[^"]*"|NIL)\s+(.*)$', text)
+            if not match:
+                continue
+            name = match.group(1).strip()
+            if len(name) >= 2 and name[0] == name[-1] == '"':
+                name = name[1:-1]
+            if name:
+                names.append(name)
+        return names
+
+    def find_folder(self, candidates: tuple[str, ...]) -> str:
+        names = self.list_folder_names()
+        lowered = {name.lower(): name for name in names}
+        for candidate in candidates:
+            if candidate.lower() in lowered:
+                return lowered[candidate.lower()]
+        for candidate in candidates:
+            for name in names:
+                if name.lower().endswith(candidate.lower()):
+                    return name
+        raise AgentmejlError(
+            "Hittade inte IMAP-mappen " + candidates[0] + "."
+        )
+
+    def append_message(self, folder: str, raw: bytes, flags: str = "") -> None:
+        conn = self.connect()
+        flag_text = f"({flags})" if flags else None
+        try:
+            status, _ = conn.append(folder, flag_text, None, raw)
+        except imaplib.IMAP4.error:
+            raise AgentmejlError(f"Kunde inte spara mejlet i {folder}.")
+        if status != "OK":
+            raise AgentmejlError(f"Kunde inte spara mejlet i {folder}.")
+
+    def fetch_reply_headers(self, uid: str) -> dict:
+        msg = parse_message(self._fetch_raw(uid, ""))
+        message_id = (msg.get("Message-ID") or msg.get("Message-Id") or "").strip()
+        references = (msg.get("References") or "").strip()
+        if message_id:
+            references = (references + " " + message_id).strip()
+        return {
+            "message_id": message_id,
+            "references": references,
+            "subject": decode_header_value(msg.get("Subject")),
+            "from": decode_header_value(msg.get("From")),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Skicka och utkast
+# ---------------------------------------------------------------------------
+
+class SendLimiter:
+    """Max antal skickade mejl per timme och brevlåda."""
+
+    def __init__(self, limit: int = SEND_LIMIT_PER_HOUR, window: int = 3600, clock=None):
+        self.limit = limit
+        self.window = window
+        self.clock = clock or time.time
+        self._events: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, mailbox: str) -> None:
+        with self._lock:
+            now = self.clock()
+            recent = [stamp for stamp in self._events.get(mailbox, []) if now - stamp < self.window]
+            if len(recent) >= self.limit:
+                self._events[mailbox] = recent
+                raise RateLimited("För många skickade mejl den senaste timmen.")
+            recent.append(now)
+            self._events[mailbox] = recent
+
+    def rollback(self, mailbox: str) -> None:
+        with self._lock:
+            events = self._events.get(mailbox) or []
+            if events:
+                events.pop()
+                self._events[mailbox] = events
+
+
+def _reply_subject(subject: str) -> str:
+    text = (subject or "").strip()
+    if text.lower().startswith("re:"):
+        return text
+    return f"Re: {text}" if text else "Re:"
+
+
+def build_outgoing_message(config: Config, payload: dict, reply_headers: dict | None = None):
+    to_addr = str(payload.get("to") or "").strip()
+    subject = str(payload.get("subject") or "").strip()
+    text = str(payload.get("text") or "")
+    if not to_addr:
+        raise AgentmejlError("Saknar mottagare (to).")
+    if reply_headers:
+        if not subject:
+            subject = _reply_subject(reply_headers.get("subject") or "")
+        elif not subject.lower().startswith("re:"):
+            subject = _reply_subject(subject)
+    if not subject:
+        raise AgentmejlError("Saknar ämne (subject).")
+
+    msg = EmailMessage()
+    msg["From"] = config.username
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=config.username.split("@")[-1])
+    if reply_headers and reply_headers.get("message_id"):
+        msg["In-Reply-To"] = reply_headers["message_id"]
+        if reply_headers.get("references"):
+            msg["References"] = reply_headers["references"]
+    msg.set_content(text)
+    return msg
+
+
+def send_smtp(config: Config, message, smtp_factory=None) -> None:
+    raw_from = config.username
+    recipients = [addr.strip() for addr in str(message["To"]).split(",") if addr.strip()]
+    if smtp_factory is not None:
+        client = smtp_factory(config)
+        try:
+            client.login(config.username, config.password)
+            client.send_message(message, from_addr=raw_from, to_addrs=recipients)
+        finally:
+            try:
+                client.quit()
+            except Exception:
+                pass
+        return
+
+    context = ssl.create_default_context()
+    last_error = None
+    attempts = (
+        ("ssl", config.smtp_port or DEFAULT_SMTP_PORT),
+        ("starttls", DEFAULT_SMTP_FALLBACK_PORT),
+    )
+    for mode, port in attempts:
+        client = None
+        try:
+            if mode == "ssl":
+                client = smtplib.SMTP_SSL(config.smtp_host, port, context=context, timeout=30)
+            else:
+                client = smtplib.SMTP(config.smtp_host, port, timeout=30)
+                client.starttls(context=context)
+            client.login(config.username, config.password)
+            client.send_message(message, from_addr=raw_from, to_addrs=recipients)
+            client.quit()
+            return
+        except Exception as exc:
+            last_error = exc
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+    raise AgentmejlError(
+        f"Kunde inte skicka mejlet ({last_error.__class__.__name__ if last_error else 'SMTP'})."
+    )
+
+
+def call_mailbox_factory(mailbox_factory, name: str | None = None):
+    try:
+        signature = inspect.signature(mailbox_factory)
+        params = list(signature.parameters.values())
+        accepts_name = any(
+            p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.kind == p.POSITIONAL_ONLY
+            or p.kind == p.POSITIONAL_OR_KEYWORD
+            for p in params
+        )
+    except (TypeError, ValueError):
+        accepts_name = True
+    if accepts_name:
+        return mailbox_factory(name)
+    return mailbox_factory()
+
+
+def prepare_outgoing(app_config: Config, payload: dict, mailbox_factory) -> tuple:
+    box_cfg = app_config.resolve_mailbox(payload.get("mailbox"))
+    reply_headers = None
+    reply_uid = payload.get("reply_to_uid")
+    with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
+        if reply_uid:
+            reply_headers = box.fetch_reply_headers(_require_uid(str(reply_uid)))
+        message = build_outgoing_message(box_cfg, payload, reply_headers)
+    return box_cfg, message
+
+
+def save_draft(app_config: Config, payload: dict, mailbox_factory) -> dict:
+    box_cfg, message = prepare_outgoing(app_config, payload, mailbox_factory)
+    raw = message.as_bytes()
+    with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
+        folder = box.find_folder(DRAFT_FOLDER_NAMES)
+        box.append_message(folder, raw, flags="\\Draft")
+    return {
+        "ok": True,
+        "mailbox": box_cfg.name,
+        "folder": folder,
+        "to": message["To"],
+        "subject": message["Subject"],
+        "message_id": message["Message-ID"],
+        "in_reply_to": message.get("In-Reply-To", ""),
+        "references": message.get("References", ""),
+    }
+
+
+def send_mail(app_config: Config, payload: dict, mailbox_factory,
+              smtp_factory=None, limiter: SendLimiter | None = None) -> dict:
+    if not app_config.allow_send:
+        raise SendDisabled("Skickande är avstängt. Sätt AGENTMEJL_ALLOW_SEND=true i .env.")
+    box_cfg, message = prepare_outgoing(app_config, payload, mailbox_factory)
+    if limiter is not None:
+        limiter.check(box_cfg.name)
+    try:
+        send_smtp(box_cfg, message, smtp_factory=smtp_factory)
+    except Exception:
+        if limiter is not None:
+            limiter.rollback(box_cfg.name)
+        raise
+    raw = message.as_bytes()
+    saved = False
+    folder = ""
+    try:
+        with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
+            folder = box.find_folder(SENT_FOLDER_NAMES)
+            box.append_message(folder, raw, flags="\\Seen")
+            saved = True
+    except AgentmejlError:
+        saved = False
+    return {
+        "ok": True,
+        "mailbox": box_cfg.name,
+        "to": message["To"],
+        "subject": message["Subject"],
+        "message_id": message["Message-ID"],
+        "in_reply_to": message.get("In-Reply-To", ""),
+        "references": message.get("References", ""),
+        "saved_to_sent": saved,
+        "folder": folder,
+    }
+
 
 # ---------------------------------------------------------------------------
 # MCP-server över stdio (JSON-RPC, bara standardbibliotek)
@@ -618,7 +984,7 @@ def run_mcp(config: Config, stdin=None, stdout=None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# HTTP-server på localhost (nyckelkrav, bara läsning)
+# HTTP-server på localhost (nyckelkrav)
 # ---------------------------------------------------------------------------
 
 def extract_bearer_token(header: str | None) -> str:
@@ -659,7 +1025,7 @@ def _require_uid(uid: str) -> str:
     return uid
 
 
-def handle_http_get(mailbox_factory, path: str, query: dict) -> tuple[int, object]:
+def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config | None = None) -> tuple[int, object]:
     """Hantera ett autentiserat GET-anrop. Returnerar (status, JSON-värde)."""
     parts = [p for p in path.split("/") if p]
 
@@ -668,6 +1034,15 @@ def handle_http_get(mailbox_factory, path: str, query: dict) -> tuple[int, objec
         if not values:
             return None
         return values[0]
+
+    if parts == ["mailboxes"]:
+        if app_config is None:
+            return 200, []
+        return 200, app_config.public_mailboxes()
+
+    mailbox_name = q("mailbox")
+    if app_config is not None:
+        app_config.resolve_mailbox(mailbox_name)
 
     known = (
         parts == ["check"]
@@ -680,7 +1055,7 @@ def handle_http_get(mailbox_factory, path: str, query: dict) -> tuple[int, objec
     if not known:
         return 404, {"error": "not_found"}
 
-    with mailbox_factory() as box:
+    with call_mailbox_factory(mailbox_factory, mailbox_name) as box:
         if parts == ["check"]:
             return 200, box.check()
         if parts == ["list"]:
@@ -704,7 +1079,21 @@ def handle_http_get(mailbox_factory, path: str, query: dict) -> tuple[int, objec
         return 200, box.get_attachment(uid, index)
 
 
-def make_http_handler(api_key: str, mailbox_factory):
+def handle_http_post(app_config: Config, mailbox_factory, path: str, payload: dict,
+                     smtp_factory=None, limiter: SendLimiter | None = None) -> tuple[int, object]:
+    parts = [p for p in path.split("/") if p]
+    if parts == ["draft"]:
+        return 200, save_draft(app_config, payload, mailbox_factory)
+    if parts == ["send"]:
+        return 200, send_mail(
+            app_config, payload, mailbox_factory,
+            smtp_factory=smtp_factory, limiter=limiter,
+        )
+    return 404, {"error": "not_found"}
+
+
+def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None = None,
+                      smtp_factory=None, limiter: SendLimiter | None = None):
     """Bygg en request-handler som kräver Bearer-nyckel på varje anrop."""
 
     class AgentmejlHandler(BaseHTTPRequestHandler):
@@ -730,19 +1119,36 @@ def make_http_handler(api_key: str, mailbox_factory):
 
         def _dispatch(self) -> None:
             if not self._authorized():
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    self.rfile.read(length)
                 self._send_json(401, {"error": "unauthorized"})
-                return
-            if self.command != "GET":
-                self._send_json(405, {"error": "method_not_allowed"})
                 return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query)
             try:
-                status, value = handle_http_get(mailbox_factory, path, query)
+                if self.command == "GET":
+                    status, value = handle_http_get(
+                        mailbox_factory, path, query, app_config=app_config)
+                elif self.command == "POST" and path in ("/send", "/draft"):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length else b"{}"
+                    try:
+                        payload = json.loads(raw.decode("utf-8") or "{}")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        raise AgentmejlError("Ogiltig JSON.")
+                    if not isinstance(payload, dict):
+                        raise AgentmejlError("JSON måste vara ett objekt.")
+                    status, value = handle_http_post(
+                        app_config or Config(), mailbox_factory, path, payload,
+                        smtp_factory=smtp_factory, limiter=limiter)
+                else:
+                    self._send_json(405, {"error": "method_not_allowed"})
+                    return
                 self._send_json(status, value)
             except AgentmejlError as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(getattr(exc, "status", 400), {"error": str(exc)})
             except Exception as exc:
                 # Logga typ och text, aldrig headers, nyckel eller lösenord.
                 sys.stderr.write("HTTP 500 %s: %s\n" % (type(exc).__name__, exc))
@@ -770,12 +1176,21 @@ def make_http_handler(api_key: str, mailbox_factory):
 
 
 def make_http_server(config: Config, mailbox_factory=None,
-                     host: str = "127.0.0.1", port: int | None = None):
+                     host: str = "127.0.0.1", port: int | None = None,
+                     smtp_factory=None, limiter: SendLimiter | None = None):
     """Skapa HTTP-servern. Vägrar starta om API-nyckeln saknas."""
     config.require_api_key()
     bind_port = config.http_port if port is None else port
-    factory = mailbox_factory or (lambda: Mailbox(config))
-    handler = make_http_handler(config.api_key, factory)
+
+    def default_factory(name=None):
+        box_cfg = config.resolve_mailbox(name)
+        return Mailbox(box_cfg)
+
+    factory = mailbox_factory or default_factory
+    handler = make_http_handler(
+        config.api_key, factory, app_config=config,
+        smtp_factory=smtp_factory, limiter=limiter or SendLimiter(),
+    )
     try:
         return ThreadingHTTPServer((host, bind_port), handler)
     except OSError as exc:
@@ -834,11 +1249,12 @@ def print_result(value, as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agentmejl",
-        description="Läs en IMAP-brevlåda skrivskyddat (v1: ingen sändning).",
+        description="Läs och, om det är påslaget, skicka mejl via IMAP/SMTP.",
     )
     parser.add_argument("--json", action="store_true",
                         help="skriv svaret som JSON (för agenten)")
     parser.add_argument("--env", default=None, help="sökväg till .env-fil")
+    parser.add_argument("--mailbox", default=None, help="brevlådans namn")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("check", help="testa anslutning och inloggning")
@@ -859,6 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("mcp", help="kör som MCP-server över stdio")
     sub.add_parser("serve", help="kör HTTP-server på localhost (kräver API-nyckel)")
+    sub.add_parser("mailboxes", help="lista konfigurerade brevlådor")
 
     args = parser.parse_args(argv)
     try:
@@ -869,7 +1286,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             run_http(config)
             return 0
-        with Mailbox(config) as box:
+        if args.command == "mailboxes":
+            print_result(config.public_mailboxes(), args.json)
+            return 0
+        box_cfg = config.resolve_mailbox(args.mailbox)
+        with Mailbox(box_cfg) as box:
             if args.command == "check":
                 value = box.check()
             elif args.command == "list":

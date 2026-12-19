@@ -41,7 +41,7 @@ def make_message(subject="Hej Björn, ägget är klart", body="Återkommer i mor
 class FakeIMAP:
     """Minimal IMAP-fe­jk som svarar som imaplib förvänder sig."""
 
-    def __init__(self, messages, folders=None):
+    def __init__(self, messages, folders=None, folder_messages=None, flags=None):
         self.messages = messages  # uid (str) -> raw bytes
         self.selected_readonly = None
         self.selected = False
@@ -49,10 +49,22 @@ class FakeIMAP:
         self.literal = None
         self.folders = folders or ["INBOX", "Drafts", "Sent"]
         self.appended = []
+        self.current_folder = "INBOX"
+        self.folder_messages = folder_messages or {"INBOX": messages}
+        self.flags = flags or {uid: set() for uid in messages}
+        self.created = []
+        self.moved = []
+        self.next_uid = max([int(uid) for uid in messages] or [0]) + 1
 
     def select(self, folder, readonly=False):
+        name = folder.strip('"')
         self.selected = True
         self.selected_readonly = readonly
+        self.current_folder = name
+        if name in self.folder_messages:
+            self.messages = self.folder_messages[name]
+        elif name != "INBOX":
+            self.messages = self.folder_messages.setdefault(name, {})
         return "OK", [str(len(self.messages)).encode()]
 
     def _require_selected(self, command):
@@ -82,12 +94,69 @@ class FakeIMAP:
                 return "NO", [None]
             if "HEADER.FIELDS" in query:
                 raw = raw.split(b"\n\n", 1)[0] + b"\n\n"
-            return "OK", [(f"{uid} (BODY[] {{{len(raw)}}})".encode(), raw), b")"]
+            flag_text = " ".join(sorted(self.flags.get(uid, set())))
+            meta = f"{uid} (FLAGS ({flag_text}) BODY[] {{{len(raw)}}})".encode()
+            return "OK", [(meta, raw), b")"]
+        if command == "store":
+            uid, operation, flag_text = args
+            flags = self.flags.setdefault(uid, set())
+            if "Seen" in str(flag_text):
+                if str(operation).startswith("+"):
+                    flags.add("\\Seen")
+                else:
+                    flags.discard("\\Seen")
+            if "Deleted" in str(flag_text) and str(operation).startswith("+"):
+                flags.add("\\Deleted")
+            return "OK", [b"STORE completed"]
+        if command == "copy":
+            uid, dest = args
+            dest = str(dest).strip('"')
+            raw = self.messages.get(uid)
+            if raw is None:
+                return "NO", [None]
+            new_uid = str(self.next_uid)
+            self.next_uid += 1
+            self.folder_messages.setdefault(dest, {})[new_uid] = raw
+            if dest not in self.folders:
+                self.folders.append(dest)
+            self.moved.append({"uid": uid, "dest": dest, "new_uid": new_uid, "op": "copy"})
+            return "OK", [f"[COPYUID 1 {uid} {new_uid}]".encode()]
+        if command == "move":
+            uid, dest = args
+            dest = str(dest).strip('"')
+            raw = self.messages.get(uid)
+            if raw is None:
+                return "NO", [None]
+            new_uid = str(self.next_uid)
+            self.next_uid += 1
+            self.folder_messages.setdefault(dest, {})[new_uid] = raw
+            self.messages.pop(uid, None)
+            self.folder_messages[self.current_folder] = self.messages
+            if dest not in self.folders:
+                self.folders.append(dest)
+            self.moved.append({"uid": uid, "dest": dest, "new_uid": new_uid, "op": "move"})
+            return "OK", [f"[COPYUID 1 {uid} {new_uid}]".encode()]
         raise AssertionError(f"oväntat kommando {command}")
 
     def list(self, *args):
         data = [f'(\\HasNoChildren) "/" "{name}"'.encode() for name in self.folders]
         return "OK", data
+
+    def create(self, folder):
+        name = folder.strip('"')
+        if getattr(self, "require_inbox_prefix", False) and not name.upper().startswith("INBOX"):
+            return "NO", [b"Mailbox name should probably be prefixed with: INBOX."]
+        if name not in self.folders:
+            self.folders.append(name)
+        self.folder_messages.setdefault(name, {})
+        self.created.append(name)
+        return "OK", [b"CREATE completed"]
+
+    def expunge(self):
+        deleted = [uid for uid, flags in self.flags.items() if "\\Deleted" in flags]
+        for uid in deleted:
+            self.messages.pop(uid, None)
+        return "OK", [b"EXPUNGE completed"]
 
     def append(self, folder, flags, date_time, raw):
         name = folder.strip('"')
@@ -607,6 +676,182 @@ class SendHttpTests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertIn("timmen", payload["error"])
         self.assertEqual(len(self.smtp.sent), 20)
+
+
+class FolderMarkMoveTests(unittest.TestCase):
+    API_KEY = "test-nyckel-mappar"
+
+    def setUp(self):
+        inbox = {
+            "1": make_message(subject="Oläst i inkorgen"),
+            "2": make_message(subject="Redan läst"),
+        }
+        sent = {
+            "8": make_message(subject="Skickat testmejl", body="Kopia i Sent"),
+        }
+        self.fake = FakeIMAP(
+            inbox,
+            folders=["INBOX", "Drafts", "Sent"],
+            folder_messages={"INBOX": inbox, "Sent": sent, "Drafts": {}},
+            flags={"1": set(), "2": {"\\Seen"}, "8": {"\\Seen"}},
+        )
+        self.config = Config(
+            username="marley@zoloread.com",
+            password="hemligt",
+            api_key=self.API_KEY,
+            http_port=0,
+            allow_send=True,
+        )
+        self.smtp = FakeSMTP()
+        factory = lambda name=None: Mailbox(self.config, connection=self.fake)  # noqa: E731
+        self.server = agentmejl.make_http_server(
+            self.config, mailbox_factory=factory, host="127.0.0.1", port=0,
+            smtp_factory=lambda cfg: self.smtp,
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, path, key=None, method="GET", payload=None):
+        headers = {}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = Request(f"http://127.0.0.1:{self.port}{path}", data=data,
+                      headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8")
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError:
+                parsed = {"raw": body}
+            return exc.code, parsed
+
+    def test_list_and_read_include_seen(self):
+        status, payload = self._request("/list", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        by_uid = {m["uid"]: m for m in payload}
+        self.assertFalse(by_uid["1"]["seen"])
+        self.assertTrue(by_uid["2"]["seen"])
+        status, mail = self._request("/read/1", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertFalse(mail["seen"])
+        self.assertTrue(self.fake.selected_readonly)
+
+    def test_mark_seen_and_unseen(self):
+        status, payload = self._request("/mark", key=self.API_KEY, method="POST", payload={
+            "uid": "1", "seen": True,
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["seen"])
+        self.assertIn("\\Seen", self.fake.flags["1"])
+        status, mail = self._request("/read/1", key=self.API_KEY)
+        self.assertTrue(mail["seen"])
+        status, payload = self._request("/mark", key=self.API_KEY, method="POST", payload={
+            "uid": "1", "seen": False,
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["seen"])
+        status, listed = self._request("/list", key=self.API_KEY)
+        by_uid = {m["uid"]: m for m in listed}
+        self.assertFalse(by_uid["1"]["seen"])
+
+    def test_folders_and_list_sent(self):
+        status, payload = self._request("/folders", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        names = [item["name"] for item in payload]
+        self.assertIn("INBOX", names)
+        self.assertIn("Sent", names)
+        status, listed = self._request("/list?folder=Sent", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(listed[0]["uid"], "8")
+        self.assertEqual(listed[0]["subject"], "Skickat testmejl")
+        self.assertTrue(listed[0]["seen"])
+
+    def test_search_and_read_in_folder(self):
+        status, payload = self._request("/search?q=Skickat&folder=Sent", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["uid"], "8")
+        status, mail = self._request("/read/8?folder=Sent", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertIn("Kopia i Sent", mail["body"])
+
+    def test_move_creates_folder_and_returns_new_uid(self):
+        status, payload = self._request("/move", key=self.API_KEY, method="POST", payload={
+            "uid": "1", "folder": "AgentmejlTest",
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["folder"], "AgentmejlTest")
+        self.assertTrue(payload["new_uid"])
+        self.assertTrue(any(name.endswith("AgentmejlTest") for name in self.fake.created))
+        status, listed = self._request("/list?folder=AgentmejlTest", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(listed[0]["subject"], "Oläst i inkorgen")
+        status, inbox = self._request("/list", key=self.API_KEY)
+        self.assertNotIn("1", [m["uid"] for m in inbox])
+
+    def test_send_and_draft_with_attachments(self):
+        blob = base64.b64encode(b"liten-bilaga-ao").decode("ascii")
+        status, payload = self._request("/draft", key=self.API_KEY, method="POST", payload={
+            "to": "kund@example.se",
+            "subject": "Utkast med bilaga",
+            "text": "Se bilagan",
+            "attachments": [{"filename": "../hemlig.txt", "content_base64": blob}],
+        })
+        self.assertEqual(status, 200)
+        raw = self.fake.appended[0]["raw"]
+        self.assertIn(b"hemlig.txt", raw)
+        self.assertNotIn(b"../hemlig.txt", raw)
+        status, payload = self._request("/send", key=self.API_KEY, method="POST", payload={
+            "to": "kund@example.se",
+            "subject": "Skick med bilaga",
+            "text": "Här kommer filen",
+            "attachments": [{"filename": "rapport-åäö.txt", "content_base64": blob}],
+        })
+        self.assertEqual(status, 200)
+        sent = self.smtp.sent[0]
+        filenames = [part.get_filename() for part in sent.iter_attachments()]
+        self.assertIn("rapport-åäö.txt", filenames)
+
+    def test_attachments_over_10mb_return_413(self):
+        huge = base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode("ascii")
+        status, payload = self._request("/send", key=self.API_KEY, method="POST", payload={
+            "to": "kund@example.se",
+            "subject": "För stor",
+            "text": "nej",
+            "attachments": [{"filename": "stor.bin", "content_base64": huge}],
+        })
+        self.assertEqual(status, 413)
+        self.assertIn("10 MB", payload["error"])
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_move_prefixes_inbox_when_server_requires_it(self):
+        self.fake.require_inbox_prefix = True
+        status, payload = self._request("/move", key=self.API_KEY, method="POST", payload={
+            "uid": "1", "folder": "AgentmejlTest",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["folder"], "INBOX.AgentmejlTest")
+        self.assertIn("INBOX.AgentmejlTest", self.fake.created)
+
+    def test_mark_requires_api_key(self):
+        status, payload = self._request("/mark", method="POST", payload={
+            "uid": "1", "seen": True,
+        })
+        self.assertEqual(status, 401)
+        self.assertEqual(payload, {"error": "unauthorized"})
 
 
 if __name__ == "__main__":

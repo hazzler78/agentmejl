@@ -8,8 +8,9 @@ i en webbläsare. agentmejl kör på din egen dator, pratar IMAP och SMTP med
 webbhotellet och ger agenten enkla verktyg: kolla inkorgen, läsa mejl,
 söka, hämta bilagor, spara utkast och — när du själv slår på det — skicka.
 
-Läsning öppnar brevlådan skrivskyddat och hämtar mejl med `BODY.PEEK`,
-så inkorgen markeras inte som läst. Skickande kräver både API-nyckel och
+Läsning hämtar mejl med `BODY.PEEK`, så list och read markerar inte
+mejlen som lästa. Markera läst eller oläst görs uttryckligen med
+`POST /mark`. Skickande kräver både API-nyckel och
 `AGENTMEJL_ALLOW_SEND=true`. Standard är att skickande är avstängt.
 
 Lösenordet ligger i en lokal `.env`-fil på din dator. Det lämnar aldrig
@@ -153,6 +154,7 @@ används den första brevlådan. Okänt namn ger `404`.
 
 ```text
 GET  /mailboxes
+GET  /folders
 GET  /check
 GET  /list?limit=10
 GET  /read/<uid>
@@ -161,7 +163,13 @@ GET  /attachments/<uid>
 GET  /attachment/<uid>/<index>
 POST /send
 POST /draft
+POST /mark
+POST /move
 ```
+
+`/list`, `/read`, `/search` och `/attachments` tar `?folder=<namn>`.
+Utan parametern används `INBOX`. `/folders` listar mapparna i
+brevlådan. List- och read-svar innehåller `seen`.
 
 `/mailboxes` listar namn och adresser, aldrig lösenord.
 `/attachments/<uid>` listar filnamn och storlek utan att spara till
@@ -171,14 +179,25 @@ disk. `/attachment/<uid>/<index>` returnerar en bilaga som base64,
 `POST /send` och `POST /draft` tar JSON:
 
 ```json
-{"mailbox": "zoloread", "to": "kund@example.se", "subject": "Hej", "text": "Brödtext", "reply_to_uid": "43"}
+{"mailbox": "zoloread", "to": "kund@example.se", "subject": "Hej", "text": "Brödtext", "reply_to_uid": "43", "attachments": [{"filename": "rapport.txt", "content_base64": "..."}]}
 ```
 
-`mailbox` och `reply_to_uid` är valfria. Vid svar sätts `In-Reply-To`
-och `References` från originalmejlet, och ämnet får `Re:` om det saknas.
+`mailbox`, `reply_to_uid` och `attachments` är valfria. Filnamn
+saneras. Bilagorna får vara högst 10 MB totalt, annars `413`.
+Vid svar sätts `In-Reply-To` och `References` från originalmejlet,
+och ämnet får `Re:` om det saknas.
 `/draft` sparar i IMAP-mappen Drafts. `/send` skickar via
 `send.one.com` (port 465 SSL, annars 587 STARTTLS) och sparar en kopia
 i Sent.
+
+```json
+POST /mark   {"mailbox": "zoloread", "uid": "43", "seen": true}
+POST /move   {"mailbox": "zoloread", "uid": "43", "folder": "Arkiv"}
+```
+
+`/mark` sätter eller tar bort `\Seen`. `/move` flyttar mejlet och
+skapar målmappen om den saknas. Svaret innehåller `new_uid` om
+servern ger ett nytt uid. Valfri `from_folder` anger källmappen.
 
 `/send` kräver `AGENTMEJL_ALLOW_SEND=true`. Är värdet `false` blir
 svaret `403`. Högst 20 skickade mejl per timme och brevlåda; över det
@@ -195,8 +214,8 @@ GitHub, loggar eller felrapporter.
 
 ## Säkerhet
 
-- Läsning är skrivskyddad: brevlådan öppnas med `readonly` och mejl
-  hämtas med `BODY.PEEK`. Ingen radering.
+- Läsning hämtar mejl med `BODY.PEEK` och öppnar mappen skrivskyddat.
+  `/mark` och `/move` ändrar brevlådan bara när de anropas uttryckligen.
 - Skickande kräver samma API-nyckel som allt annat, och dessutom
   `AGENTMEJL_ALLOW_SEND=true` i `.env`. Standard är `false`.
 - Högst 20 skickade mejl per timme och brevlåda.
@@ -218,4 +237,5 @@ python -m unittest discover -s tests -v
 Testerna kör mot fejkad IMAP och SMTP, så de behöver varken nätverk
 eller lösenord. De täcker bland annat svenska tecken (å, ä, ö) i ämne och
 text, bilagor, inbäddade bilder, MCP-verktygen, HTTP-läget med
-nyckelkrav, flera brevlådor, utkast, skickspärren och timgränsen.
+nyckelkrav, flera brevlådor, utkast, skickspärren, timgränsen,
+lästmarkering, mappar, bilagor vid skick och flytt.

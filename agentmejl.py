@@ -2,7 +2,8 @@
 """agentmejl — en liten brygga mellan en AI-agent och en vanlig IMAP-brevlåda.
 
 Läser en eller flera brevlådor: lista, läsa, söka och hämta bilagor.
-Läsning öppnar brevlådan skrivskyddat och använder BODY.PEEK.
+Läsning använder BODY.PEEK så mejl inte markeras som lästa av misstag.
+Markera läst/oläst, flytta mejl, mappar och bilagor vid skick stöds.
 Skickande och utkast kräver API-nyckel. Skickande kräver dessutom
 AGENTMEJL_ALLOW_SEND=true.
 
@@ -60,6 +61,7 @@ DEFAULT_SMTP_FALLBACK_PORT = 587
 DEFAULT_HTTP_PORT = 8765
 ATTACHMENT_DIR = "bilagor"
 SEND_LIMIT_PER_HOUR = 20
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 DRAFT_FOLDER_NAMES = ("Drafts", "Draft", "INBOX.Drafts", "Utkast")
 SENT_FOLDER_NAMES = ("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Skickat")
 
@@ -141,6 +143,10 @@ class SendDisabled(AgentmejlError):
 
 class RateLimited(AgentmejlError):
     status = 429
+
+
+class PayloadTooLarge(AgentmejlError):
+    status = 413
 
 
 def parse_env_text(text: str) -> dict:
@@ -367,14 +373,42 @@ def safe_filename(name: str) -> str:
     return name or "bilaga"
 
 
-def summarize_message(uid: str, msg) -> dict:
+def summarize_message(uid: str, msg, seen: bool = False) -> dict:
     return {
         "uid": uid,
         "from": decode_header_value(msg.get("From")),
         "to": decode_header_value(msg.get("To")),
         "subject": decode_header_value(msg.get("Subject")),
         "date": decode_header_value(msg.get("Date")),
+        "seen": bool(seen),
     }
+
+
+def flags_include_seen(raw_flags) -> bool:
+    if raw_flags is None:
+        return False
+    if isinstance(raw_flags, bytes):
+        text = raw_flags.decode("utf-8", errors="replace")
+    else:
+        text = str(raw_flags)
+    return bool(re.search(r"\\Seen\b", text, flags=re.IGNORECASE))
+
+
+def parse_copyuid(data) -> str | None:
+    chunks = []
+    if isinstance(data, (list, tuple)):
+        for item in data:
+            if isinstance(item, bytes):
+                chunks.append(item.decode("utf-8", errors="replace"))
+            elif item:
+                chunks.append(str(item))
+    elif data:
+        chunks.append(str(data))
+    text = " ".join(chunks)
+    match = re.search(r"COPYUID\s+\d+\s+\S+\s+(\d+)", text, flags=re.IGNORECASE)
+    if match:
+        return match.group(1)
+    return None
 
 
 def parse_message(raw: bytes):
@@ -386,12 +420,17 @@ def parse_message(raw: bytes):
 # ---------------------------------------------------------------------------
 
 class Mailbox:
-    """Skrivskyddad IMAP-anslutning. `connection` kan bytas ut i tester."""
+    """IMAP-anslutning. `connection` kan bytas ut i tester."""
 
     def __init__(self, config: Config, connection=None):
         self.config = config
         self._conn = connection
         self._owns_connection = connection is None
+        self.folder = config.folder or DEFAULT_FOLDER
+
+    def use_folder(self, folder: str | None) -> None:
+        name = (folder or self.config.folder or DEFAULT_FOLDER).strip()
+        self.folder = name or DEFAULT_FOLDER
 
     def __enter__(self) -> "Mailbox":
         self.connect()
@@ -442,12 +481,12 @@ class Mailbox:
                 pass
         self._conn = None
 
-    def _select(self) -> int:
+    def _select(self, readonly: bool = True) -> int:
         conn = self.connect()
-        # readonly=True: servern låter oss inte ändra något i brevlådan.
-        status, data = conn.select(self.config.folder, readonly=True)
+        # readonly=True vid läsning: BODY.PEEK plus EXAMINE ändrar inte flaggor.
+        status, data = conn.select(self.folder, readonly=readonly)
         if status != "OK":
-            raise AgentmejlError(f"Kunde inte öppna mappen {self.config.folder}.")
+            raise AgentmejlError(f"Kunde inte öppna mappen {self.folder}.")
         try:
             return int(data[0])
         except (TypeError, ValueError, IndexError):
@@ -462,21 +501,33 @@ class Mailbox:
         return data[0].decode("ascii", errors="ignore").split()
 
     def _fetch_raw(self, uid: str, what: str) -> bytes:
+        raw, _seen = self._fetch_with_flags(uid, what)
+        return raw
+
+    def _fetch_with_flags(self, uid: str, what: str) -> tuple[bytes, bool]:
         conn = self.connect()
         # FETCH kräver SELECTED. read/attachments anropade tidigare FETCH
         # direkt efter LOGIN, vilket servern avvisar.
         self._select()
         # BODY.PEEK: hämtar utan att markera mejlet som läst.
         try:
-            status, data = conn.uid("fetch", uid, f"(BODY.PEEK[{what}])")
+            status, data = conn.uid("fetch", uid, f"(FLAGS BODY.PEEK[{what}])")
         except imaplib.IMAP4.error:
             raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
         if status != "OK" or not data:
             raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
+        raw = None
+        flag_blob = b""
         for item in data:
             if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
-                return item[1]
-        raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
+                raw = item[1]
+                if isinstance(item[0], bytes):
+                    flag_blob += item[0]
+            elif isinstance(item, bytes):
+                flag_blob += item
+        if raw is None:
+            raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
+        return raw, flags_include_seen(flag_blob)
 
     # -- kommandon ---------------------------------------------------------
 
@@ -486,7 +537,7 @@ class Mailbox:
             "ok": True,
             "host": self.config.host,
             "username": self.config.username,
-            "folder": self.config.folder,
+            "folder": self.folder,
             "messages": count,
         }
 
@@ -495,13 +546,14 @@ class Mailbox:
         newest = uids[-limit:] if limit > 0 else []
         result = []
         for uid in reversed(newest):
-            raw = self._fetch_raw(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
-            result.append(summarize_message(uid, parse_message(raw)))
+            raw, seen = self._fetch_with_flags(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
+            result.append(summarize_message(uid, parse_message(raw), seen=seen))
         return result
 
     def read_mail(self, uid: str) -> dict:
-        msg = parse_message(self._fetch_raw(uid, ""))
-        result = summarize_message(uid, msg)
+        raw, seen = self._fetch_with_flags(uid, "")
+        msg = parse_message(raw)
+        result = summarize_message(uid, msg, seen=seen)
         result["body"] = extract_body(msg)
         result["attachments"] = [
             {k: v for k, v in att.items() if not k.startswith("_")}
@@ -548,8 +600,8 @@ class Mailbox:
         found.sort(key=lambda uid: int(uid) if uid.isdigit() else 0)
         result = []
         for uid in reversed(found[-limit:]):
-            raw = self._fetch_raw(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
-            result.append(summarize_message(uid, parse_message(raw)))
+            raw, seen = self._fetch_with_flags(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
+            result.append(summarize_message(uid, parse_message(raw), seen=seen))
         return result
 
     def get_attachments(self, uid: str, out_dir: str | Path = ATTACHMENT_DIR,
@@ -646,6 +698,114 @@ class Mailbox:
         if status != "OK":
             raise AgentmejlError(f"Kunde inte spara mejlet i {folder}.")
 
+    def list_folders(self) -> list[dict]:
+        return [{"name": name} for name in self.list_folder_names()]
+
+    def ensure_folder(self, folder: str) -> str:
+        names = self.list_folder_names()
+        lowered = {name.lower(): name for name in names}
+        if folder.lower() in lowered:
+            return lowered[folder.lower()]
+        candidates = [folder]
+        # one.com kräver att nya mappar ligger under INBOX.
+        if not folder.upper().startswith("INBOX"):
+            candidates.append("INBOX." + folder)
+        conn = self.connect()
+        last_error = False
+        for candidate in candidates:
+            if candidate.lower() in lowered:
+                return lowered[candidate.lower()]
+            try:
+                status, _ = conn.create(candidate)
+            except imaplib.IMAP4.error:
+                last_error = True
+                continue
+            if status == "OK":
+                return candidate
+            last_error = True
+        if last_error:
+            raise AgentmejlError(f"Kunde inte skapa mappen {folder}.")
+        raise AgentmejlError(f"Kunde inte skapa mappen {folder}.")
+
+    def mark_seen(self, uid: str, seen: bool) -> dict:
+        conn = self.connect()
+        self._select(readonly=False)
+        operation = "+FLAGS" if seen else "-FLAGS"
+        try:
+            status, data = conn.uid("store", uid, operation, r"(\Seen)")
+        except imaplib.IMAP4.error:
+            raise AgentmejlError(f"Kunde inte ändra läst-flaggan för uid {uid}.")
+        if status != "OK":
+            raise AgentmejlError(f"Kunde inte ändra läst-flaggan för uid {uid}.")
+        _raw, now_seen = self._fetch_with_flags(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
+        return {"ok": True, "uid": uid, "folder": self.folder, "seen": now_seen}
+
+    def move_mail(self, uid: str, dest_folder: str) -> dict:
+        dest = dest_folder.strip()
+        if not dest:
+            raise AgentmejlError("Saknar målmapp (folder).")
+        source = self.folder
+        dest = self.ensure_folder(dest)
+        message_id = ""
+        try:
+            raw = self._fetch_raw(uid, "HEADER.FIELDS (MESSAGE-ID)")
+            message_id = (parse_message(raw).get("Message-ID") or "").strip()
+        except AgentmejlError:
+            message_id = ""
+        conn = self.connect()
+        self._select(readonly=False)
+        new_uid = None
+        moved = False
+        try:
+            status, data = conn.uid("move", uid, dest)
+            if status == "OK":
+                moved = True
+                new_uid = parse_copyuid(data)
+        except (imaplib.IMAP4.error, AttributeError):
+            moved = False
+        if not moved:
+            try:
+                status, data = conn.uid("copy", uid, dest)
+            except imaplib.IMAP4.error:
+                raise AgentmejlError(f"Kunde inte flytta uid {uid} till {dest}.")
+            if status != "OK":
+                raise AgentmejlError(f"Kunde inte flytta uid {uid} till {dest}.")
+            new_uid = parse_copyuid(data)
+            try:
+                status, _ = conn.uid("store", uid, "+FLAGS", r"(\Deleted)")
+                if status != "OK":
+                    raise AgentmejlError(f"Kunde inte flytta uid {uid} till {dest}.")
+                conn.expunge()
+            except imaplib.IMAP4.error:
+                raise AgentmejlError(f"Kunde inte flytta uid {uid} till {dest}.")
+        if not new_uid and message_id:
+            new_uid = self._find_uid_by_message_id(dest, message_id)
+        return {
+            "ok": True,
+            "uid": uid,
+            "new_uid": new_uid,
+            "from_folder": source,
+            "folder": dest,
+        }
+
+    def _find_uid_by_message_id(self, folder: str, message_id: str) -> str | None:
+        previous = self.folder
+        self.folder = folder
+        try:
+            conn = self.connect()
+            self._select()
+            quoted = '"' + message_id.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            try:
+                status, data = conn.uid("search", None, "HEADER", "Message-ID", quoted)
+            except (imaplib.IMAP4.error, UnicodeEncodeError):
+                return None
+            if status != "OK":
+                return None
+            uids = self._decode_uid_list(data)
+            return uids[-1] if uids else None
+        finally:
+            self.folder = previous
+
     def fetch_reply_headers(self, uid: str) -> dict:
         msg = parse_message(self._fetch_raw(uid, ""))
         message_id = (msg.get("Message-ID") or msg.get("Message-Id") or "").strip()
@@ -724,7 +884,39 @@ def build_outgoing_message(config: Config, payload: dict, reply_headers: dict | 
         if reply_headers.get("references"):
             msg["References"] = reply_headers["references"]
     msg.set_content(text)
+    for filename, payload in decode_outgoing_attachments(payload.get("attachments")):
+        msg.add_attachment(
+            payload,
+            maintype="application",
+            subtype="octet-stream",
+            filename=filename,
+        )
     return msg
+
+
+def decode_outgoing_attachments(raw_attachments) -> list[tuple[str, bytes]]:
+    if not raw_attachments:
+        return []
+    if not isinstance(raw_attachments, list):
+        raise AgentmejlError("attachments måste vara en lista.")
+    decoded = []
+    total = 0
+    for item in raw_attachments:
+        if not isinstance(item, dict):
+            raise AgentmejlError("Varje bilaga måste vara ett objekt.")
+        filename = safe_filename(str(item.get("filename") or "bilaga"))
+        raw_b64 = item.get("content_base64")
+        if raw_b64 is None:
+            raise AgentmejlError("Bilagan saknar content_base64.")
+        try:
+            data = base64.b64decode(str(raw_b64), validate=False)
+        except Exception:
+            raise AgentmejlError("Ogiltig base64 i bilaga.")
+        total += len(data)
+        if total > MAX_ATTACHMENT_BYTES:
+            raise PayloadTooLarge("Bilagorna är större än 10 MB totalt.")
+        decoded.append((filename, data))
+    return decoded
 
 
 def send_smtp(config: Config, message, smtp_factory=None) -> None:
@@ -1047,6 +1239,7 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
     known = (
         parts == ["check"]
         or parts == ["list"]
+        or parts == ["folders"]
         or (len(parts) == 2 and parts[0] == "read")
         or parts == ["search"]
         or (len(parts) == 2 and parts[0] == "attachments")
@@ -1056,8 +1249,12 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
         return 404, {"error": "not_found"}
 
     with call_mailbox_factory(mailbox_factory, mailbox_name) as box:
+        if hasattr(box, "use_folder"):
+            box.use_folder(q("folder"))
         if parts == ["check"]:
             return 200, box.check()
+        if parts == ["folders"]:
+            return 200, box.list_folders()
         if parts == ["list"]:
             limit = _parse_positive_int(q("limit"), 10, "limit")
             return 200, box.list_new(limit)
@@ -1089,7 +1286,41 @@ def handle_http_post(app_config: Config, mailbox_factory, path: str, payload: di
             app_config, payload, mailbox_factory,
             smtp_factory=smtp_factory, limiter=limiter,
         )
+    if parts == ["mark"]:
+        return 200, mark_mail(app_config, payload, mailbox_factory)
+    if parts == ["move"]:
+        return 200, move_mail(app_config, payload, mailbox_factory)
     return 404, {"error": "not_found"}
+
+
+def mark_mail(app_config: Config, payload: dict, mailbox_factory) -> dict:
+    box_cfg = app_config.resolve_mailbox(payload.get("mailbox"))
+    uid = _require_uid(str(payload.get("uid") or ""))
+    if "seen" not in payload:
+        raise AgentmejlError("Saknar seen (true/false).")
+    seen = payload.get("seen")
+    if not isinstance(seen, bool):
+        raise AgentmejlError("seen måste vara true eller false.")
+    with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
+        if hasattr(box, "use_folder"):
+            box.use_folder(payload.get("folder"))
+        result = box.mark_seen(uid, seen)
+    result["mailbox"] = box_cfg.name
+    return result
+
+
+def move_mail(app_config: Config, payload: dict, mailbox_factory) -> dict:
+    box_cfg = app_config.resolve_mailbox(payload.get("mailbox"))
+    uid = _require_uid(str(payload.get("uid") or ""))
+    dest = str(payload.get("folder") or "").strip()
+    if not dest:
+        raise AgentmejlError("Saknar målmapp (folder).")
+    with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
+        if hasattr(box, "use_folder"):
+            box.use_folder(payload.get("from_folder") or payload.get("source_folder"))
+        result = box.move_mail(uid, dest)
+    result["mailbox"] = box_cfg.name
+    return result
 
 
 def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None = None,
@@ -1131,7 +1362,7 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
                 if self.command == "GET":
                     status, value = handle_http_get(
                         mailbox_factory, path, query, app_config=app_config)
-                elif self.command == "POST" and path in ("/send", "/draft"):
+                elif self.command == "POST" and path in ("/send", "/draft", "/mark", "/move"):
                     length = int(self.headers.get("Content-Length") or 0)
                     raw = self.rfile.read(length) if length else b"{}"
                     try:

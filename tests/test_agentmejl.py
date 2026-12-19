@@ -42,21 +42,33 @@ class FakeIMAP:
     def __init__(self, messages):
         self.messages = messages  # uid (str) -> raw bytes
         self.selected_readonly = None
+        self.selected = False
         self.fetch_queries = []
+        self.literal = None
 
     def select(self, folder, readonly=False):
+        self.selected = True
         self.selected_readonly = readonly
         return "OK", [str(len(self.messages)).encode()]
 
+    def _require_selected(self, command):
+        if not self.selected:
+            raise AssertionError(f"{command} kräver SELECTED, inte AUTH")
+
     def uid(self, command, *args):
+        self._require_selected(command)
         if command == "search":
-            criteria = args[-1] if args else "ALL"
-            if criteria == "ALL":
-                uids = sorted(self.messages, key=int)
+            if self.literal is not None:
+                needle = self.literal.decode("utf-8", errors="ignore").lower()
+                self.literal = None
             else:
-                needle = criteria.strip('"').lower()
-                uids = [uid for uid, raw in self.messages.items()
-                        if needle in raw.decode("utf-8", errors="ignore").lower()]
+                criteria = args[-1] if args else "ALL"
+                if criteria == "ALL":
+                    uids = sorted(self.messages, key=int)
+                    return "OK", [" ".join(uids).encode()]
+                needle = str(criteria).strip('"').lower()
+            uids = [uid for uid, raw in self.messages.items()
+                    if needle in raw.decode("utf-8", errors="ignore").lower()]
             return "OK", [" ".join(uids).encode()]
         if command == "fetch":
             uid, query = args
@@ -187,7 +199,7 @@ class HttpTests(unittest.TestCase):
 
     def setUp(self):
         self.box, self.fake = make_box({
-            "1": make_message(subject="Första"),
+            "1": make_message(subject="Första", body="Här ligger Ägget i sjön."),
             "2": make_message(subject="Andra", attachment=("rapport.txt", b"abc")),
             "3": make_message(subject="Tredje åäö", inline_image=True),
         })
@@ -262,6 +274,29 @@ class HttpTests(unittest.TestCase):
         self.assertEqual([m["uid"] for m in payload], ["3", "2"])
         self.assertTrue(self.fake.selected_readonly)
         self.assertTrue(all("BODY.PEEK" in q for q in self.fake.fetch_queries))
+
+    def test_read_returns_json(self):
+        status, payload = self._request("/read/3", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["uid"], "3")
+        self.assertEqual(payload["subject"], "Tredje åäö")
+        self.assertIn("Å ä ö!", payload["body"])
+        self.assertTrue(self.fake.selected_readonly)
+        self.assertTrue(all("BODY.PEEK" in q for q in self.fake.fetch_queries))
+
+    def test_search_returns_json(self):
+        status, payload = self._request("/search?q=%C3%84gget", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["uid"] for m in payload], ["1"])
+        self.assertEqual(payload[0]["subject"], "Första")
+        self.assertTrue(self.fake.selected_readonly)
+
+    def test_attachments_returns_json(self):
+        status, payload = self._request("/attachments/2", key=self.API_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["filename"], "rapport.txt")
+        self.assertEqual(payload[0]["size_bytes"], 3)
+        self.assertTrue(self.fake.selected_readonly)
 
     def test_attachments_list_does_not_write_disk(self):
         status, payload = self._request("/attachments/2", key=self.API_KEY)

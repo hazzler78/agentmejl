@@ -293,6 +293,18 @@ class Mailbox:
                 self.config.host, self.config.port, ssl_context=context, timeout=30
             )
             conn.login(self.config.username, self.config.password)
+            # one.com m.fl. kräver UTF8=ACCEPT innan SELECT för att åäö ska gå
+            # att skicka i SEARCH. ENABLE är bara tillåtet i AUTH-läge.
+            try:
+                caps = conn.capabilities or ()
+                names = {
+                    (c.decode("ascii", "ignore") if isinstance(c, bytes) else str(c))
+                    for c in caps
+                }
+                if "ENABLE" in names:
+                    conn.enable("UTF8=ACCEPT")
+            except (imaplib.IMAP4.error, AttributeError):
+                pass
         except imaplib.IMAP4.error:
             raise AgentmejlError(
                 "Inloggningen misslyckades. Kontrollera IMAP_USERNAME och "
@@ -335,8 +347,14 @@ class Mailbox:
 
     def _fetch_raw(self, uid: str, what: str) -> bytes:
         conn = self.connect()
+        # FETCH kräver SELECTED. read/attachments anropade tidigare FETCH
+        # direkt efter LOGIN, vilket servern avvisar.
+        self._select()
         # BODY.PEEK: hämtar utan att markera mejlet som läst.
-        status, data = conn.uid("fetch", uid, f"(BODY.PEEK[{what}])")
+        try:
+            status, data = conn.uid("fetch", uid, f"(BODY.PEEK[{what}])")
+        except imaplib.IMAP4.error:
+            raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
         if status != "OK" or not data:
             raise AgentmejlError(f"Hittade inget mejl med uid {uid}.")
         for item in data:
@@ -375,22 +393,45 @@ class Mailbox:
         ]
         return result
 
+    def _decode_uid_list(self, data) -> list[str]:
+        if not data or not data[0]:
+            return []
+        raw = data[0]
+        if isinstance(raw, bytes):
+            return raw.decode("ascii", errors="ignore").split()
+        return str(raw).split()
+
+    def _search_field(self, field: str, text: str) -> list[str]:
+        """Sök i ett fält. Svenska tecken skickas som UTF-8, inte ASCII."""
+        conn = self.connect()
+        self._select()
+        quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        try:
+            status, data = conn.uid("search", None, field, quoted)
+        except UnicodeEncodeError:
+            # imaplib är kvar i ASCII-läge: skicka sökordet som literal.
+            conn.literal = text.encode("utf-8")
+            status, data = conn.uid("search", None, field)
+        except imaplib.IMAP4.error:
+            return []
+        if status != "OK":
+            return []
+        return self._decode_uid_list(data)
+
     def search_mail(self, text: str, limit: int = 20) -> list[dict]:
         if not text.strip():
             raise AgentmejlError("Söktexten är tom.")
-        # Citera söktexten säkert för IMAP.
-        quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        conn = self.connect()
-        self._select()
-        try:
-            status, data = conn.uid("search", "UTF-8", "TEXT", quoted)
-        except (imaplib.IMAP4.error, UnicodeEncodeError):
-            status, data = conn.uid("search", None, "TEXT", quoted)
-        if status != "OK" or not data or not data[0]:
-            return []
-        uids = data[0].decode("ascii", errors="ignore").split()
+        # one.com matchar SUBJECT även när TEXT ger tomt svar.
+        found = []
+        seen = set()
+        for field in ("SUBJECT", "TEXT", "FROM"):
+            for uid in self._search_field(field, text):
+                if uid not in seen:
+                    seen.add(uid)
+                    found.append(uid)
+        found.sort(key=lambda uid: int(uid) if uid.isdigit() else 0)
         result = []
-        for uid in reversed(uids[-limit:]):
+        for uid in reversed(found[-limit:]):
             raw = self._fetch_raw(uid, "HEADER.FIELDS (FROM TO SUBJECT DATE)")
             result.append(summarize_message(uid, parse_message(raw)))
         return result
@@ -702,7 +743,9 @@ def make_http_handler(api_key: str, mailbox_factory):
                 self._send_json(status, value)
             except AgentmejlError as exc:
                 self._send_json(400, {"error": str(exc)})
-            except Exception:
+            except Exception as exc:
+                # Logga typ och text, aldrig headers, nyckel eller lösenord.
+                sys.stderr.write("HTTP 500 %s: %s\n" % (type(exc).__name__, exc))
                 self._send_json(500, {"error": "internal_error"})
 
         def do_GET(self):

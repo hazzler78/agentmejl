@@ -1,0 +1,9 @@
+# Hemligheter — får aldrig till GitHub
+.env
+
+# Nedladdade bilagor
+bilagor/
+
+# Python
+__pycache__/
+*.pyc

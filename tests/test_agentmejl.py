@@ -875,5 +875,300 @@ class FolderMarkMoveTests(unittest.TestCase):
         self.assertEqual(payload, {"error": "unauthorized"})
 
 
+class HttpHarness:
+    """Startar en riktig HTTP-server mot fejkad IMAP/SMTP."""
+
+    def start_server(self, config, fakes, smtp=None):
+        self.smtp = smtp or FakeSMTP()
+
+        def factory(name=None):
+            chosen = config.resolve_mailbox(name)
+            return Mailbox(chosen, connection=fakes[chosen.name])
+
+        self.server = agentmejl.make_http_server(
+            config, mailbox_factory=factory, host="127.0.0.1", port=0,
+            smtp_factory=lambda cfg: self.smtp,
+            limiter=agentmejl.SendLimiter(limit=20),
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def request(self, path, key=None, method="GET", payload=None):
+        headers = {}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = Request(f"http://127.0.0.1:{self.port}{path}", data=data,
+                      headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8")
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError:
+                parsed = {"raw": body}
+            return exc.code, parsed
+
+
+class PerMailboxKeyTests(HttpHarness, unittest.TestCase):
+    """Nyckel per brevlåda: Gareths nyckel når bara doneunder."""
+
+    MASTER = "huvudnyckel-test"
+    GARETH = "gareth-nyckel-test"
+
+    def setUp(self):
+        self.fakes = {
+            "zoloread": FakeIMAP({"1": make_message(subject="Från zoloread")}),
+            "4days": FakeIMAP({"1": make_message(subject="Från 4days")}),
+            "doneunder": FakeIMAP({"1": make_message(subject="Från doneunder")}),
+        }
+        self.boxes = [
+            Config(name="zoloread", username="marley@zoloread.com",
+                   password="hemligt1"),
+            Config(name="4days", username="mikael@4days.ai",
+                   password="hemligt2"),
+            Config(name="doneunder", username="gareth@doneunder.ai",
+                   password="hemligt3", mailbox_api_key=self.GARETH),
+        ]
+        self.config = Config(
+            username="marley@zoloread.com", password="hemligt1",
+            api_key=self.MASTER, http_port=0, name="zoloread",
+            mailboxes=self.boxes, allow_send=True,
+        )
+        self.start_server(self.config, self.fakes)
+
+    def tearDown(self):
+        self.stop_server()
+
+    def test_mailbox_key_reaches_own_mailbox(self):
+        status, payload = self.request(
+            "/list?mailbox=doneunder", key=self.GARETH)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["subject"], "Från doneunder")
+
+    def test_mailbox_key_denied_on_other_mailboxes(self):
+        for path in ("/list?mailbox=zoloread", "/list?mailbox=4days",
+                     "/check?mailbox=4days", "/read/1?mailbox=zoloread",
+                     "/search?q=x&mailbox=4days", "/folders?mailbox=zoloread",
+                     "/attachments/1?mailbox=4days"):
+            status, payload = self.request(path, key=self.GARETH)
+            self.assertEqual(status, 403, path)
+            self.assertIn("doneunder", payload["error"])
+
+    def test_mailbox_key_denied_on_post_to_other_mailbox(self):
+        for path, payload in (
+            ("/draft", {"mailbox": "4days", "to": "x@y.se",
+                        "subject": "Hej", "text": "x"}),
+            ("/send", {"mailbox": "zoloread", "to": "x@y.se",
+                       "subject": "Hej", "text": "x"}),
+            ("/mark", {"mailbox": "4days", "uid": "1", "seen": True}),
+            ("/move", {"mailbox": "4days", "uid": "1", "folder": "Arkiv"}),
+        ):
+            status, _ = self.request(path, key=self.GARETH, method="POST",
+                                     payload=payload)
+            self.assertEqual(status, 403, path)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_call_without_mailbox_lands_in_own_mailbox(self):
+        status, payload = self.request("/list", key=self.GARETH)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["subject"], "Från doneunder")
+        status, payload = self.request("/draft", key=self.GARETH, method="POST",
+                                       payload={"to": "x@y.se", "subject": "Hej",
+                                                "text": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["mailbox"], "doneunder")
+
+    def test_mailboxes_filtered_for_mailbox_key(self):
+        status, payload = self.request("/mailboxes", key=self.GARETH)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["name"] for m in payload], ["doneunder"])
+        dumped = json.dumps(payload)
+        self.assertNotIn("hemligt", dumped)
+        self.assertNotIn(self.GARETH, dumped)
+
+    def test_master_key_still_reaches_everything(self):
+        for name, subject in (("zoloread", "Från zoloread"),
+                              ("4days", "Från 4days"),
+                              ("doneunder", "Från doneunder")):
+            status, payload = self.request(f"/list?mailbox={name}", key=self.MASTER)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload[0]["subject"], subject)
+        status, payload = self.request("/mailboxes", key=self.MASTER)
+        self.assertEqual([m["name"] for m in payload],
+                         ["zoloread", "4days", "doneunder"])
+        # Utan brevlåda gäller första brevlådan, som förut.
+        status, payload = self.request("/list", key=self.MASTER)
+        self.assertEqual(payload[0]["subject"], "Från zoloread")
+
+    def test_wrong_key_is_401(self):
+        for key in ("fel-nyckel", "", None):
+            status, payload = self.request("/list?mailbox=doneunder", key=key)
+            self.assertEqual(status, 401)
+            self.assertEqual(payload, {"error": "unauthorized"})
+
+    def test_per_mailbox_allow_send_overrides_global(self):
+        # Globalt på, men doneunder avstängd: Gareth kan inte skicka,
+        # huvudnyckeln kan fortfarande skicka från zoloread.
+        self.boxes[2].allow_send_override = False
+        status, payload = self.request("/send", key=self.GARETH, method="POST",
+                                       payload={"to": "x@y.se", "subject": "Hej",
+                                                "text": "x"})
+        self.assertEqual(status, 403)
+        self.assertIn("avstängt", payload["error"])
+        self.assertEqual(self.smtp.sent, [])
+        status, _ = self.request("/send", key=self.MASTER, method="POST",
+                                 payload={"mailbox": "zoloread", "to": "x@y.se",
+                                          "subject": "Hej", "text": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_per_mailbox_allow_send_can_open_when_global_closed(self):
+        self.config.allow_send = False
+        self.boxes[2].allow_send_override = True
+        status, _ = self.request("/send", key=self.GARETH, method="POST",
+                                 payload={"to": "x@y.se", "subject": "Hej",
+                                          "text": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.smtp.sent), 1)
+        status, _ = self.request("/send", key=self.MASTER, method="POST",
+                                 payload={"mailbox": "zoloread", "to": "x@y.se",
+                                          "subject": "Hej", "text": "x"})
+        self.assertEqual(status, 403)
+
+    def test_config_parses_mailbox_key_and_allow_send(self):
+        values = {
+            "MAILBOX_1_NAME": "zoloread", "MAILBOX_1_USER": "a@b.se",
+            "MAILBOX_1_PASS": "hemligt1",
+            "MAILBOX_2_NAME": "doneunder", "MAILBOX_2_USER": "g@d.se",
+            "MAILBOX_2_PASS": "hemligt2",
+            "MAILBOX_2_API_KEY": "egen-nyckel",
+            "MAILBOX_2_ALLOW_SEND": "false",
+        }
+        boxes = agentmejl._load_mailboxes(
+            lambda key, default="": values.get(key, default))
+        self.assertEqual(boxes[0].mailbox_api_key, "")
+        self.assertIsNone(boxes[0].allow_send_override)
+        self.assertEqual(boxes[1].mailbox_api_key, "egen-nyckel")
+        self.assertIs(boxes[1].allow_send_override, False)
+        self.assertNotIn("egen-nyckel", repr(boxes[1]))
+
+    def test_duplicate_keys_rejected(self):
+        config = Config(
+            username="a@b.se", password="x", api_key="samma",
+            mailboxes=[Config(name="doneunder", username="g@d.se",
+                              password="y", mailbox_api_key="samma")],
+        )
+        with self.assertRaises(agentmejl.AgentmejlError):
+            config.validate()
+
+
+def make_threaded_message(references, message_id="<sista@example.com>",
+                          subject="Re: Hej"):
+    return (
+        "From: Björn <bjorn@example.se>\r\n"
+        "To: agent@example.com\r\n"
+        f"Subject: {subject}\r\n"
+        + (f"Message-ID: {message_id}\r\n" if message_id else "")
+        + (f"References: {references}\r\n" if references else "")
+        + "Content-Type: text/plain; charset=utf-8\r\n\r\nHej\r\n"
+    ).encode("utf-8")
+
+
+class ReplyThreadingTests(HttpHarness, unittest.TestCase):
+    """reply_to_uid: radbruten References kraschade med 500 (20 dec)."""
+
+    API_KEY = "test-nyckel-reply"
+
+    def setUp(self):
+        refs = " ".join(f"<msg{i}@mail.example.com>" for i in range(12))
+        folded = refs[:60] + "\r\n\t" + refs[60:]
+        self.fake = FakeIMAP({
+            "54": make_threaded_message(folded),
+            "55": make_threaded_message("", message_id=None),
+            "56": make_message(subject="Enkel fråga",
+                               message_id="<orig@example.com>"),
+        })
+        self.config = Config(
+            username="agent@example.com", password="hemligt",
+            api_key=self.API_KEY, http_port=0, allow_send=True,
+        )
+        self.start_server(self.config, {"default": self.fake})
+
+    def tearDown(self):
+        self.stop_server()
+
+    def _send(self, payload):
+        return self.request("/send", key=self.API_KEY, method="POST",
+                            payload=payload)
+
+    def test_folded_references_reply_works(self):
+        status, payload = self._send({
+            "to": "bjorn@example.se", "subject": "Re: Hej",
+            "text": "Svar.", "reply_to_uid": "54",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["in_reply_to"], "<sista@example.com>")
+        self.assertNotIn("\n", payload["references"])
+        self.assertNotIn("\r", payload["references"])
+        self.assertIn("<msg0@mail.example.com>", payload["references"])
+        self.assertTrue(payload["references"].endswith("<sista@example.com>"))
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_reply_uid_as_integer(self):
+        status, payload = self._send({
+            "to": "bjorn@example.se", "subject": "Enkel fråga",
+            "text": "Svar.", "reply_to_uid": 56,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["in_reply_to"], "<orig@example.com>")
+
+    def test_missing_message_id_is_4xx_and_never_sends(self):
+        status, payload = self._send({
+            "to": "bjorn@example.se", "subject": "Re: Hej",
+            "text": "Svar.", "reply_to_uid": "55",
+        })
+        self.assertEqual(status, 422)
+        self.assertIn("Message-ID", payload["error"])
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_unknown_uid_is_4xx_and_never_sends(self):
+        status, payload = self._send({
+            "to": "bjorn@example.se", "subject": "Re: Hej",
+            "text": "Svar.", "reply_to_uid": "999",
+        })
+        self.assertGreaterEqual(status, 400)
+        self.assertLess(status, 500)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_invalid_uid_is_4xx_and_never_sends(self):
+        for uid in ("abc", True, "54; DROP"):
+            status, _ = self._send({
+                "to": "bjorn@example.se", "subject": "Re: Hej",
+                "text": "Svar.", "reply_to_uid": uid,
+            })
+            self.assertGreaterEqual(status, 400, uid)
+            self.assertLess(status, 500, uid)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_clean_message_ids_unfolds_and_dedupes(self):
+        raw = "<a@x.se>\r\n\t<b@x.se> <a@x.se> skräp <inte giltig>"
+        self.assertEqual(agentmejl.clean_message_ids(raw),
+                         ["<a@x.se>", "<b@x.se>"])
+        self.assertEqual(agentmejl.clean_message_id(""), "")
+        self.assertEqual(agentmejl.clean_message_id("inget id här"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

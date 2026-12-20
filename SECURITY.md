@@ -6,11 +6,26 @@ IMAP- och SMTP-lösenord samt API-nyckeln ligger bara i en lokal `.env`-fil
 på din dator. `.env` ska inte checkas in. Programmet skriver aldrig ut
 lösenord eller nyckel i svar, loggar eller felmeddelanden.
 
+## En nyckel per person eller agent
+
+`AGENTMEJL_API_KEY` är huvudnyckeln och når alla brevlådor. Dela aldrig
+ut den till någon annan. Ska en annan person eller agent nå en enda
+brevlåda får den brevlådan en egen nyckel, `MAILBOX_N_API_KEY`. Den
+nyckeln når bara sin egen brevlåda: anrop mot en annan brevlåda ger
+`403`, anrop utan brevlåda landar i nyckelns egen, och `/mailboxes`
+listar bara den. Nyckeln går att stänga av genom att ta bort raden ur
+`.env` och starta om servern, utan att någon annans nyckel påverkas.
+Varje nyckel ska vara unik; servern vägrar starta om samma nyckel
+används på två ställen. Nycklar jämförs i konstant tid och skrivs
+aldrig ut i svar eller loggar.
+
 ## Skickande kräver godkännande
 
 Läsning är standard. Skickande kräver både giltig API-nyckel och
 `AGENTMEJL_ALLOW_SEND=true` i `.env`. Standardvärdet är `false`.
-Ägaren slår på skickande manuellt. Högst 20 mejl per timme och brevlåda.
+`MAILBOX_N_ALLOW_SEND=true/false` kan överstyra den globala spärren för
+just den brevlådan. Ägaren slår på skickande manuellt. Högst 20 mejl
+per timme och brevlåda.
 
 ## Rapportera säkerhetsproblem
 

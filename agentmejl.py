@@ -5,7 +5,8 @@ Läser en eller flera brevlådor: lista, läsa, söka och hämta bilagor.
 Läsning använder BODY.PEEK så mejl inte markeras som lästa av misstag.
 Markera läst/oläst, flytta mejl, mappar och bilagor vid skick stöds.
 Skickande och utkast kräver API-nyckel. Skickande kräver dessutom
-AGENTMEJL_ALLOW_SEND=true.
+AGENTMEJL_ALLOW_SEND=true (eller MAILBOX_N_ALLOW_SEND för en brevlåda).
+Huvudnyckeln når alla brevlådor; en MAILBOX_N_API_KEY når bara sin egen.
 
 Bara Pythons standardbibliotek — inga pip-installationer behövs.
 
@@ -85,6 +86,12 @@ class Config:
     smtp_port: int = DEFAULT_SMTP_PORT
     allow_send: bool = False
     mailboxes: list = field(default_factory=list)
+    # Egen API-nyckel för just den här brevlådan (MAILBOX_N_API_KEY).
+    # En sådan nyckel når bara sin egen brevlåda. Tom = ingen egen nyckel.
+    mailbox_api_key: str = field(default="", repr=False)
+    # MAILBOX_N_ALLOW_SEND: True/False överstyr den globala spärren för
+    # just den här brevlådan. None = den globala AGENTMEJL_ALLOW_SEND gäller.
+    allow_send_override: bool | None = None
 
     def validate(self) -> None:
         boxes = self.mailboxes or [self]
@@ -100,9 +107,29 @@ class Config:
                 "Saknar inställning i .env: " + ", ".join(missing)
                 + ". Kopiera .env.example till .env och fyll i."
             )
+        # Samma nyckel på två ställen gör det oklart vilken brevlåda den
+        # öppnar. Hellre ett tydligt startfel än en tyst felkoppling.
+        seen_keys = {}
+        named_keys = [("AGENTMEJL_API_KEY", self.api_key)]
+        named_keys += [
+            (f"{box.name}: API_KEY", box.mailbox_api_key) for box in boxes
+        ]
+        for label, key in named_keys:
+            key = (key or "").strip()
+            if not key:
+                continue
+            if key in seen_keys:
+                raise AgentmejlError(
+                    f"API-nyckeln för {label} är samma som för "
+                    f"{seen_keys[key]}. Varje nyckel ska vara unik."
+                )
+            seen_keys[key] = label
 
     def require_api_key(self) -> None:
-        if not self.api_key.strip():
+        has_mailbox_key = any(
+            (box.mailbox_api_key or "").strip() for box in self.mailbox_list()
+        )
+        if not self.api_key.strip() and not has_mailbox_key:
             raise AgentmejlError(
                 "Saknar AGENTMEJL_API_KEY i .env. Servern startar inte utan nyckel."
             )
@@ -120,10 +147,11 @@ class Config:
                 return box
         raise MailboxNotFound(f"Okänd brevlåda: {wanted}")
 
-    def public_mailboxes(self) -> list[dict]:
+    def public_mailboxes(self, only: str | None = None) -> list[dict]:
         return [
             {"name": box.name, "address": box.username, "host": box.host}
             for box in self.mailbox_list()
+            if only is None or box.name == only
         ]
 
 
@@ -147,6 +175,18 @@ class RateLimited(AgentmejlError):
 
 class PayloadTooLarge(AgentmejlError):
     status = 413
+
+
+class ForbiddenMailbox(AgentmejlError):
+    """Brevlådenyckel använd mot en annan brevlåda än sin egen."""
+
+    status = 403
+
+
+class ReplyThreadError(AgentmejlError):
+    """Svaret kan inte trådas. Inget skickas — felet kommer före SMTP."""
+
+    status = 422
 
 
 def parse_env_text(text: str) -> dict:
@@ -231,6 +271,18 @@ def _parse_bool_port(raw: str, label: str, default: int) -> int:
     return port
 
 
+def _parse_optional_bool(raw: str, label: str) -> bool | None:
+    """Tomt = inte satt (None). Annars true/false, annars tydligt fel."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise AgentmejlError(f"{label} i .env måste vara true eller false.")
+
+
 def _load_mailboxes(get) -> list:
     numbered = []
     index = 1
@@ -240,7 +292,8 @@ def _load_mailboxes(get) -> list:
         password = get(prefix + "PASS") or get(prefix + "PASSWORD")
         name = get(prefix + "NAME")
         host = get(prefix + "HOST")
-        if not any([user, password, name, host, get(prefix + "PORT")]):
+        if not any([user, password, name, host, get(prefix + "PORT"),
+                    get(prefix + "API_KEY"), get(prefix + "ALLOW_SEND")]):
             break
         numbered.append(Config(
             name=name or f"mailbox{index}",
@@ -252,6 +305,10 @@ def _load_mailboxes(get) -> list:
             smtp_host=get(prefix + "SMTP_HOST", DEFAULT_SMTP_HOST) or DEFAULT_SMTP_HOST,
             smtp_port=_parse_bool_port(
                 get(prefix + "SMTP_PORT"), prefix + "SMTP_PORT", DEFAULT_SMTP_PORT
+            ),
+            mailbox_api_key=get(prefix + "API_KEY").strip(),
+            allow_send_override=_parse_optional_bool(
+                get(prefix + "ALLOW_SEND"), prefix + "ALLOW_SEND"
             ),
         ))
         index += 1
@@ -413,6 +470,33 @@ def parse_copyuid(data) -> str | None:
 
 def parse_message(raw: bytes):
     return email.message_from_bytes(raw, policy=email.policy.compat32)
+
+
+_MESSAGE_ID_RE = re.compile(r"<[^<>\s]+>")
+
+
+def clean_message_ids(raw: str | None) -> list[str]:
+    """Plocka giltiga Message-ID ur en header, i ordning, utan dubbletter.
+
+    Långa trådar får References radbruten (folded) av avsändaren. Råvärdet
+    innehåller då CRLF + tab, och att sätta det rakt av på ett nytt mejl
+    kraschar med ValueError. Här vecklas headern ut och bara riktiga
+    <...>-tokens behålls, så resultatet alltid går att sätta som header.
+    """
+    if not raw:
+        return []
+    unfolded = re.sub(r"\r?\n[ \t]+", " ", str(raw))
+    result = []
+    for token in _MESSAGE_ID_RE.findall(unfolded):
+        if token not in result:
+            result.append(token)
+    return result
+
+
+def clean_message_id(raw: str | None) -> str:
+    """Första giltiga Message-ID i headern, eller tom sträng."""
+    ids = clean_message_ids(raw)
+    return ids[0] if ids else ""
 
 
 # ---------------------------------------------------------------------------
@@ -816,13 +900,22 @@ class Mailbox:
 
     def fetch_reply_headers(self, uid: str) -> dict:
         msg = parse_message(self._fetch_raw(uid, ""))
-        message_id = (msg.get("Message-ID") or msg.get("Message-Id") or "").strip()
-        references = (msg.get("References") or "").strip()
-        if message_id:
-            references = (references + " " + message_id).strip()
+        message_id = clean_message_id(
+            msg.get("Message-ID") or msg.get("Message-Id")
+        )
+        if not message_id:
+            # Aldrig skicka otrådat i tysthet, och aldrig 500: felet
+            # kommer här, före SMTP, så ett omförsök inte dubbelskickar.
+            raise ReplyThreadError(
+                f"Mejlet med uid {uid} saknar giltigt Message-ID, "
+                "så svaret kan inte trådas. Inget skickades."
+            )
+        references = clean_message_ids(msg.get("References"))
+        if message_id not in references:
+            references.append(message_id)
         return {
             "message_id": message_id,
-            "references": references,
+            "references": " ".join(references),
             "subject": decode_header_value(msg.get("Subject")),
             "from": decode_header_value(msg.get("From")),
         }
@@ -880,6 +973,8 @@ def build_outgoing_message(config: Config, payload: dict, reply_headers: dict | 
             subject = _reply_subject(subject)
     if not subject:
         raise AgentmejlError("Saknar ämne (subject).")
+    if "\n" in to_addr or "\r" in to_addr or "\n" in subject or "\r" in subject:
+        raise AgentmejlError("Mottagare och ämne får inte innehålla radbrytningar.")
 
     msg = EmailMessage()
     msg["From"] = config.username
@@ -887,10 +982,20 @@ def build_outgoing_message(config: Config, payload: dict, reply_headers: dict | 
     msg["Subject"] = subject
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain=config.username.split("@")[-1])
-    if reply_headers and reply_headers.get("message_id"):
-        msg["In-Reply-To"] = reply_headers["message_id"]
-        if reply_headers.get("references"):
-            msg["References"] = reply_headers["references"]
+    if reply_headers:
+        # Städa en gång till här, så en radbruten References aldrig kan
+        # krascha header-sättningen med ValueError (500) igen.
+        message_id = clean_message_id(reply_headers.get("message_id"))
+        if not message_id:
+            raise ReplyThreadError(
+                "Originalets Message-ID är ogiltigt, så svaret kan inte "
+                "trådas. Inget skickades."
+            )
+        references = clean_message_ids(reply_headers.get("references"))
+        if message_id not in references:
+            references.append(message_id)
+        msg["In-Reply-To"] = message_id
+        msg["References"] = " ".join(references)
     msg.set_content(text)
     for filename, payload in decode_outgoing_attachments(payload.get("attachments")):
         msg.add_attachment(
@@ -993,8 +1098,15 @@ def prepare_outgoing(app_config: Config, payload: dict, mailbox_factory) -> tupl
     reply_headers = None
     reply_uid = payload.get("reply_to_uid")
     with call_mailbox_factory(mailbox_factory, box_cfg.name) as box:
-        if reply_uid:
-            reply_headers = box.fetch_reply_headers(_require_uid(str(reply_uid)))
+        if reply_uid is not None and reply_uid != "":
+            if isinstance(reply_uid, bool):
+                raise AgentmejlError("Ogiltigt uid.")
+            # Acceptera uid som både sträng och heltal.
+            if hasattr(box, "use_folder") and payload.get("folder"):
+                box.use_folder(payload.get("folder"))
+            reply_headers = box.fetch_reply_headers(
+                _require_uid(str(reply_uid).strip())
+            )
         message = build_outgoing_message(box_cfg, payload, reply_headers)
     return box_cfg, message
 
@@ -1019,8 +1131,16 @@ def save_draft(app_config: Config, payload: dict, mailbox_factory) -> dict:
 
 def send_mail(app_config: Config, payload: dict, mailbox_factory,
               smtp_factory=None, limiter: SendLimiter | None = None) -> dict:
-    if not app_config.allow_send:
-        raise SendDisabled("Skickande är avstängt. Sätt AGENTMEJL_ALLOW_SEND=true i .env.")
+    box_cfg = app_config.resolve_mailbox(payload.get("mailbox"))
+    allowed = box_cfg.allow_send_override
+    if allowed is None:
+        allowed = app_config.allow_send
+    if not allowed:
+        raise SendDisabled(
+            "Skickande är avstängt för den här brevlådan. Sätt "
+            "AGENTMEJL_ALLOW_SEND=true i .env, eller MAILBOX_N_ALLOW_SEND=true "
+            "för just den brevlådan."
+        )
     box_cfg, message = prepare_outgoing(app_config, payload, mailbox_factory)
     if limiter is not None:
         limiter.check(box_cfg.name)
@@ -1207,6 +1327,55 @@ def api_key_matches(provided: str, expected: str) -> bool:
     )
 
 
+def resolve_key_scope(app_config: Config | None, provided: str) -> tuple[bool, str | None]:
+    """Avgör vad en API-nyckel får nå. Returnerar (giltig, brevlåda|None).
+
+    Huvudnyckeln (AGENTMEJL_API_KEY) ger (True, None) = alla brevlådor,
+    precis som förut. En brevlådenyckel (MAILBOX_N_API_KEY) ger
+    (True, "<namn>") = bara den brevlådan. Fel nyckel ger (False, None).
+
+    Alla konfigurerade nycklar jämförs alltid, utan tidig utgång, så
+    svarstiden inte läcker vilken nyckel som matchade.
+    """
+    master = (app_config.api_key if app_config else "") or ""
+    boxes = app_config.mailbox_list() if app_config else []
+    provided_bytes = (provided or "").encode("utf-8")
+    master_match = False
+    scope = None
+    if master.strip():
+        master_match = hmac.compare_digest(
+            provided_bytes, master.strip().encode("utf-8"))
+    for box in boxes:
+        key = (box.mailbox_api_key or "").strip()
+        if not key:
+            continue
+        if hmac.compare_digest(provided_bytes, key.encode("utf-8")):
+            if scope is None:
+                scope = box.name
+    if master_match:
+        return True, None
+    if scope is not None:
+        return True, scope
+    return False, None
+
+
+def _scoped_mailbox_name(scope: str | None, requested) -> str | None:
+    """Brevlådan anropet ska gå till, givet nyckelns räckvidd.
+
+    Utan räckvidd (huvudnyckel) gäller det som begärdes. Med räckvidd
+    landar anrop utan brevlåda i nyckelns egen, och anrop mot en annan
+    brevlåda nekas med 403.
+    """
+    if scope is None:
+        return requested
+    if requested and str(requested).strip() != scope:
+        raise ForbiddenMailbox(
+            "Den här API-nyckeln gäller bara brevlådan "
+            f"{scope}."
+        )
+    return scope
+
+
 def _parse_positive_int(raw: str | None, default: int, name: str) -> int:
     if raw is None or raw == "":
         return default
@@ -1225,8 +1394,12 @@ def _require_uid(uid: str) -> str:
     return uid
 
 
-def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config | None = None) -> tuple[int, object]:
-    """Hantera ett autentiserat GET-anrop. Returnerar (status, JSON-värde)."""
+def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config | None = None,
+                    scope: str | None = None) -> tuple[int, object]:
+    """Hantera ett autentiserat GET-anrop. Returnerar (status, JSON-värde).
+
+    scope är brevlådan nyckeln är låst till, eller None för huvudnyckeln.
+    """
     parts = [p for p in path.split("/") if p]
 
     def q(name: str) -> str | None:
@@ -1238,9 +1411,9 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
     if parts == ["mailboxes"]:
         if app_config is None:
             return 200, []
-        return 200, app_config.public_mailboxes()
+        return 200, app_config.public_mailboxes(only=scope)
 
-    mailbox_name = q("mailbox")
+    mailbox_name = _scoped_mailbox_name(scope, q("mailbox"))
     if app_config is not None:
         app_config.resolve_mailbox(mailbox_name)
 
@@ -1285,8 +1458,13 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
 
 
 def handle_http_post(app_config: Config, mailbox_factory, path: str, payload: dict,
-                     smtp_factory=None, limiter: SendLimiter | None = None) -> tuple[int, object]:
+                     smtp_factory=None, limiter: SendLimiter | None = None,
+                     scope: str | None = None) -> tuple[int, object]:
     parts = [p for p in path.split("/") if p]
+    if scope is not None:
+        # Lås anropet till nyckelns brevlåda innan något annat händer.
+        payload = dict(payload)
+        payload["mailbox"] = _scoped_mailbox_name(scope, payload.get("mailbox"))
     if parts == ["draft"]:
         return 200, save_draft(app_config, payload, mailbox_factory)
     if parts == ["send"]:
@@ -1333,7 +1511,14 @@ def move_mail(app_config: Config, payload: dict, mailbox_factory) -> dict:
 
 def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None = None,
                       smtp_factory=None, limiter: SendLimiter | None = None):
-    """Bygg en request-handler som kräver Bearer-nyckel på varje anrop."""
+    """Bygg en request-handler som kräver Bearer-nyckel på varje anrop.
+
+    Huvudnyckeln når alla brevlådor. En brevlådenyckel
+    (MAILBOX_N_API_KEY) når bara sin egen brevlåda; anrop mot en annan
+    ger 403, anrop utan brevlåda landar i nyckelns egen.
+    """
+    if app_config is None:
+        app_config = Config(api_key=api_key)
 
     class AgentmejlHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -1352,12 +1537,13 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
             self.end_headers()
             self.wfile.write(body)
 
-        def _authorized(self) -> bool:
+        def _key_scope(self) -> tuple[bool, str | None]:
             provided = extract_bearer_token(self.headers.get("Authorization"))
-            return api_key_matches(provided, api_key)
+            return resolve_key_scope(app_config, provided)
 
         def _dispatch(self) -> None:
-            if not self._authorized():
+            authorized, scope = self._key_scope()
+            if not authorized:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > 0:
                     self.rfile.read(length)
@@ -1369,7 +1555,8 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
             try:
                 if self.command == "GET":
                     status, value = handle_http_get(
-                        mailbox_factory, path, query, app_config=app_config)
+                        mailbox_factory, path, query, app_config=app_config,
+                        scope=scope)
                 elif self.command == "POST" and path in ("/send", "/draft", "/mark", "/move"):
                     length = int(self.headers.get("Content-Length") or 0)
                     raw = self.rfile.read(length) if length else b"{}"
@@ -1381,7 +1568,7 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
                         raise AgentmejlError("JSON måste vara ett objekt.")
                     status, value = handle_http_post(
                         app_config or Config(), mailbox_factory, path, payload,
-                        smtp_factory=smtp_factory, limiter=limiter)
+                        smtp_factory=smtp_factory, limiter=limiter, scope=scope)
                 else:
                     self._send_json(405, {"error": "method_not_allowed"})
                     return

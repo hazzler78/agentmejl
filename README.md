@@ -73,6 +73,18 @@ MAILBOX_2_USER=annan@example.com
 MAILBOX_2_PASS=skriv-ditt-losenord-har
 ```
 
+Ska någon annan person eller agent nå bara en av brevlådorna får den
+brevlådan en egen nyckel. Den nyckeln når bara sin egen brevlåda —
+anrop mot en annan brevlåda ger `403`, anrop utan brevlåda landar i
+nyckelns egen, och `/mailboxes` listar bara den. Huvudnyckeln
+`AGENTMEJL_API_KEY` når fortfarande allt, precis som förut:
+
+```env
+MAILBOX_2_API_KEY=en-egen-lang-slumpnyckel
+# Valfritt: skickande för just den här brevlådan, överstyr den globala.
+MAILBOX_2_ALLOW_SEND=false
+```
+
 För one.com är IMAP `imap.one.com:993` och SMTP `send.one.com:465`.
 
 4. Skapa en API-nyckel och lägg in den som `AGENTMEJL_API_KEY`:
@@ -157,15 +169,20 @@ Skicka eller spara utkast:
 
 Bilagor får vara högst 10 MB totalt, annars `413`. Filnamn saneras.
 Vid svar sätts `In-Reply-To` och `References`, och ämnet får `Re:` om
-det saknas. `/draft` sparar i Drafts. `/send` skickar via SMTP och
-sparar en kopia i Sent.
+det saknas. `reply_to_uid` accepteras som sträng eller heltal. Saknar
+originalet giltigt `Message-ID`, eller finns inte uid, blir svaret ett
+tydligt `4xx`-fel innan något skickas — aldrig `500`, aldrig otrådat i
+tysthet, så ett omförsök aldrig kan dubbelskicka. `/draft` sparar i
+Drafts. `/send` skickar via SMTP och sparar en kopia i Sent.
 
 ```json
 POST /mark   {"mailbox": "arbete", "uid": "43", "seen": true}
 POST /move   {"mailbox": "arbete", "uid": "43", "folder": "Arkiv"}
 ```
 
-`/send` kräver `AGENTMEJL_ALLOW_SEND=true`. Annars blir svaret `403`.
+`/send` kräver `AGENTMEJL_ALLOW_SEND=true`, eller
+`MAILBOX_N_ALLOW_SEND=true` för just den brevlådan (den överstyr den
+globala). Annars blir svaret `403`.
 Högst 20 skickade mejl per timme och brevlåda; över det `429`.
 
 ```powershell
@@ -177,6 +194,8 @@ curl.exe -H "Authorization: Bearer DIN_NYCKEL" http://127.0.0.1:8765/list?limit=
 - Lösenord och API-nyckel finns bara i lokal `.env`
 - Skickande kräver godkännande via `AGENTMEJL_ALLOW_SEND=true`
 - HTTP kräver nyckel på varje anrop
+- En nyckel per person/agent: `MAILBOX_N_API_KEY` når bara sin egen
+  brevlåda och går att stänga av utan att röra andra
 - Se [SECURITY.md](SECURITY.md)
 
 ## Tester

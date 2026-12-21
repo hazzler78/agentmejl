@@ -303,8 +303,9 @@ class ConfigTests(unittest.TestCase):
 
 class McpTests(unittest.TestCase):
     def setUp(self):
-        self.box, _ = make_box({"4": make_message(subject="MCP-test åäö")})
-        self.factory = lambda: self.box  # noqa: E731
+        self.box, self.fake = make_box({"4": make_message(subject="MCP-test åäö")})
+        config = Config(username="agent@example.com", password="hemligt")
+        self.factory = lambda: Mailbox(config, connection=self.fake)  # noqa: E731
 
     def test_initialize_and_tools_list(self):
         resp = agentmejl.handle_mcp_message(self.factory, {
@@ -315,15 +316,20 @@ class McpTests(unittest.TestCase):
         resp = agentmejl.handle_mcp_message(self.factory, {
             "jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in resp["result"]["tools"]]
-        self.assertEqual(names, ["list_new", "read_mail", "search_mail", "get_attachment"])
+        self.assertEqual(names, [
+            "check_mailbox", "list_mail", "read_mail", "search_mail",
+            "list_folders", "list_attachments", "save_draft", "send_mail",
+            "mark_mail", "move_mail",
+        ])
 
-    def test_tools_call_list_new(self):
-        resp = agentmejl.handle_mcp_message(self.factory, {
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "list_new", "arguments": {"limit": 5}}})
-        value = json.loads(resp["result"]["content"][0]["text"])
-        self.assertEqual(value[0]["subject"], "MCP-test åäö")
-        self.assertFalse(resp["result"]["isError"])
+    def test_tools_call_list_mail_and_legacy_alias(self):
+        for tool in ("list_mail", "list_new"):
+            resp = agentmejl.handle_mcp_message(self.factory, {
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": tool, "arguments": {"limit": 5}}})
+            value = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(value[0]["subject"], "MCP-test åäö")
+            self.assertFalse(resp["result"]["isError"])
 
     def test_notification_gets_no_reply(self):
         resp = agentmejl.handle_mcp_message(self.factory, {
@@ -1172,3 +1178,238 @@ class ReplyThreadingTests(HttpHarness, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HttpMcpTests(HttpHarness, unittest.TestCase):
+    """MCP över Streamable HTTP: POST /mcp, samma nycklar som HTTP-API:t."""
+
+    MASTER = "huvudnyckel-mcp"
+    SCOPED = "doneunder-nyckel-mcp"
+    EXPECTED_TOOLS = [
+        "check_mailbox", "list_mail", "read_mail", "search_mail",
+        "list_folders", "list_attachments", "save_draft", "send_mail",
+        "mark_mail", "move_mail",
+    ]
+
+    def setUp(self):
+        self.fakes = {
+            "zoloread": FakeIMAP({
+                "1": make_message(subject="Från zoloread åäö",
+                                  attachment=("rapport.txt", b"abc")),
+            }),
+            "doneunder": FakeIMAP({
+                "1": make_message(subject="Från doneunder"),
+            }),
+        }
+        self.boxes = [
+            Config(name="zoloread", username="marley@zoloread.com",
+                   password="hemligt1"),
+            Config(name="doneunder", username="gareth@doneunder.ai",
+                   password="hemligt2", mailbox_api_key=self.SCOPED),
+        ]
+        self.config = Config(
+            username="marley@zoloread.com", password="hemligt1",
+            api_key=self.MASTER, http_port=0, name="zoloread",
+            mailboxes=self.boxes, allow_send=True,
+        )
+        self.start_server(self.config, self.fakes)
+
+    def tearDown(self):
+        self.stop_server()
+
+    def rpc(self, method, params=None, key=MASTER, msg_id=1):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if msg_id is not None:
+            payload["id"] = msg_id
+        if params is not None:
+            payload["params"] = params
+        return self.request("/mcp", key=key, method="POST", payload=payload)
+
+    def call(self, name, arguments=None, key=MASTER):
+        status, payload = self.rpc(
+            "tools/call", {"name": name, "arguments": arguments or {}}, key=key)
+        self.assertEqual(status, 200)
+        return payload
+
+    def call_value(self, name, arguments=None, key=MASTER):
+        payload = self.call(name, arguments, key=key)
+        self.assertFalse(payload["result"]["isError"], payload)
+        return json.loads(payload["result"]["content"][0]["text"])
+
+    def test_initialize_negotiates_protocol(self):
+        status, payload = self.rpc("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(payload["result"]["serverInfo"]["name"], "agentmejl")
+        self.assertIn("godkänt den exakta", payload["result"]["instructions"])
+        # Okänd version faller tillbaka till serverns standard.
+        _, payload = self.rpc("initialize", {"protocolVersion": "1999-01-01"})
+        self.assertEqual(payload["result"]["protocolVersion"], "2025-03-26")
+
+    def test_tools_list_has_titles_and_annotations(self):
+        status, payload = self.rpc("tools/list")
+        self.assertEqual(status, 200)
+        tools = payload["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], self.EXPECTED_TOOLS)
+        for tool in tools:
+            self.assertTrue(tool["title"], tool["name"])
+            self.assertIn("readOnlyHint", tool["annotations"])
+            self.assertIn("destructiveHint", tool["annotations"])
+            self.assertIn("mailbox", tool["inputSchema"]["properties"])
+        by_name = {t["name"]: t for t in tools}
+        for name in self.EXPECTED_TOOLS[:6]:
+            self.assertTrue(by_name[name]["annotations"]["readOnlyHint"], name)
+        for name in self.EXPECTED_TOOLS[6:]:
+            self.assertFalse(by_name[name]["annotations"]["readOnlyHint"], name)
+        self.assertIn("godkänt den exakta texten",
+                      by_name["send_mail"]["description"])
+
+    def test_ping_and_unknown_method(self):
+        status, payload = self.rpc("ping")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"], {})
+        status, payload = self.rpc("resources/list")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["error"]["code"], -32601)
+
+    def test_notification_gets_202_without_body(self):
+        req = Request(
+            f"http://127.0.0.1:{self.port}/mcp",
+            data=json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            ).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.MASTER}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 202)
+            self.assertEqual(resp.read(), b"")
+
+    def test_401_without_or_with_wrong_key(self):
+        for key in (None, "fel-nyckel"):
+            status, payload = self.rpc("tools/list", key=key)
+            self.assertEqual(status, 401)
+            self.assertEqual(payload, {"error": "unauthorized"})
+
+    def test_get_mcp_is_405(self):
+        status, payload = self.request("/mcp", key=self.MASTER)
+        self.assertEqual(status, 405)
+
+    def test_read_tools_happy_path(self):
+        check = self.call_value("check_mailbox", {"mailbox": "zoloread"})
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["username"], "marley@zoloread.com")
+        listed = self.call_value("list_mail", {"mailbox": "zoloread", "limit": 5})
+        self.assertEqual(listed[0]["subject"], "Från zoloread åäö")
+        mail = self.call_value("read_mail", {"mailbox": "zoloread", "uid": "1"})
+        self.assertIn("Å ä ö!", mail["body"])
+        found = self.call_value("search_mail", {"text": "morgon"})
+        self.assertEqual([m["uid"] for m in found], ["1"])
+        folders = self.call_value("list_folders", {"mailbox": "zoloread"})
+        self.assertIn("INBOX", [f["name"] for f in folders])
+        attachments = self.call_value(
+            "list_attachments", {"mailbox": "zoloread", "uid": "1"})
+        self.assertEqual(attachments[0]["filename"], "rapport.txt")
+        self.assertNotIn("base64", attachments[0])
+
+    def test_write_tools_happy_path(self):
+        draft = self.call_value("save_draft", {
+            "mailbox": "zoloread", "to": "x@y.se",
+            "subject": "Utkast", "text": "Hej",
+        })
+        self.assertTrue(draft["ok"])
+        self.assertEqual(self.smtp.sent, [])
+        sent = self.call_value("send_mail", {
+            "mailbox": "zoloread", "to": "x@y.se",
+            "subject": "Hej", "text": "Brödtext",
+        })
+        self.assertTrue(sent["ok"])
+        self.assertEqual(len(self.smtp.sent), 1)
+        marked = self.call_value("mark_mail", {
+            "mailbox": "zoloread", "uid": "1", "seen": True,
+        })
+        self.assertTrue(marked["seen"])
+        moved = self.call_value("move_mail", {
+            "mailbox": "zoloread", "uid": "1",
+            "destination_folder": "Arkiv",
+        })
+        self.assertEqual(moved["folder"], "Arkiv")
+
+    def test_send_mail_respects_allow_send_gate(self):
+        self.boxes[0].allow_send_override = False
+        payload = self.call("send_mail", {
+            "mailbox": "zoloread", "to": "x@y.se",
+            "subject": "Hej", "text": "x",
+        })
+        self.assertTrue(payload["result"]["isError"])
+        self.assertIn("avstängt", payload["result"]["content"][0]["text"])
+        self.assertEqual(self.smtp.sent, [])
+        # Utkast fungerar fortfarande.
+        draft = self.call_value("save_draft", {
+            "mailbox": "zoloread", "to": "x@y.se",
+            "subject": "Hej", "text": "x",
+        })
+        self.assertTrue(draft["ok"])
+
+    def test_scoped_key_only_reaches_own_mailbox(self):
+        listed = self.call_value("list_mail", {}, key=self.SCOPED)
+        self.assertEqual(listed[0]["subject"], "Från doneunder")
+        for name, arguments in (
+            ("list_mail", {"mailbox": "zoloread"}),
+            ("check_mailbox", {"mailbox": "zoloread"}),
+            ("read_mail", {"mailbox": "zoloread", "uid": "1"}),
+            ("save_draft", {"mailbox": "zoloread", "to": "x@y.se",
+                            "subject": "Hej", "text": "x"}),
+            ("send_mail", {"mailbox": "zoloread", "to": "x@y.se",
+                           "subject": "Hej", "text": "x"}),
+            ("mark_mail", {"mailbox": "zoloread", "uid": "1", "seen": True}),
+            ("move_mail", {"mailbox": "zoloread", "uid": "1",
+                           "destination_folder": "Arkiv"}),
+        ):
+            payload = self.call(name, arguments, key=self.SCOPED)
+            self.assertTrue(payload["result"]["isError"], name)
+            self.assertIn("doneunder",
+                          payload["result"]["content"][0]["text"], name)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_unknown_tool_and_missing_argument(self):
+        payload = self.call("finns_inte", {})
+        self.assertTrue(payload["result"]["isError"])
+        self.assertIn("Okänt verktyg", payload["result"]["content"][0]["text"])
+        status, payload = self.rpc(
+            "tools/call", {"name": "read_mail", "arguments": {}})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["error"]["code"], -32602)
+
+    def test_invalid_json_is_parse_error(self):
+        req = Request(
+            f"http://127.0.0.1:{self.port}/mcp",
+            data=b"inte json",
+            headers={"Authorization": f"Bearer {self.MASTER}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=5) as resp:
+                status, payload = resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            status, payload = exc.code, json.loads(exc.read())
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], -32700)
+
+    def test_no_secrets_in_mcp_responses(self):
+        for method, params in (
+            ("initialize", {"protocolVersion": "2025-03-26"}),
+            ("tools/list", None),
+            ("tools/call", {"name": "check_mailbox", "arguments": {}}),
+        ):
+            _, payload = self.rpc(method, params)
+            dumped = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn("hemligt", dumped)
+            self.assertNotIn(self.MASTER, dumped)
+            self.assertNotIn(self.SCOPED, dumped)

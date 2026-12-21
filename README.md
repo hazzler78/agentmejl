@@ -14,7 +14,8 @@ Det här kan agentmejl i dag:
 - markera läst eller oläst
 - lista mappar och läsa i valfri mapp
 - flytta mejl
-- köra som MCP-server över stdio
+- köra som MCP-server över stdio och över HTTP (`POST /mcp`),
+  så Grok Bot, Claude och andra kan lägga till den som connector
 - köra som HTTP-server med API-nyckel
 
 Läsning hämtar mejl med `BODY.PEEK`, så list och read markerar inte
@@ -114,14 +115,57 @@ python agentmejl.py --json list
 Utan `--mailbox` används den första brevlådan. Bilagor sparas i mappen
 `bilagor`. Inbäddade bilder räknas också som bilagor.
 
-## MCP över stdio
+## MCP
+
+Samma verktyg nås på två sätt: över stdio för en agent på samma dator,
+och över HTTP (Streamable HTTP) för agenter i molnet.
+
+MCP-verktygen är `check_mailbox`, `list_mail`, `read_mail`,
+`search_mail`, `list_folders` och `list_attachments` (skrivskyddade)
+samt `save_draft`, `send_mail`, `mark_mail` och `move_mail`. Varje
+verktyg tar en valfri `mailbox`-parameter. Läsning markerar aldrig mejl
+som lästa. `send_mail` kräver samma spärrar som HTTP-API:t
+(`AGENTMEJL_ALLOW_SEND` eller `MAILBOX_N_ALLOW_SEND`, högst 20 mejl per
+timme och brevlåda) och ska bara användas när ägaren godkänt den exakta
+texten — annars `save_draft`.
+
+### MCP över stdio
 
 ```powershell
 python agentmejl.py mcp
 ```
 
-MCP-verktygen är `list_new`, `read_mail`, `search_mail` och
-`get_attachment`.
+### MCP över HTTP: Grok Bot, Claude och andra connectors
+
+Starta servern och öppna en tunnel, som i HTTP-avsnittet nedan.
+Connector-adressen är då `https://<din-tunnel>/mcp`, och nyckeln går
+som header: `Authorization: Bearer <nyckel>`. Nyckelns räckvidd gäller
+exakt som för HTTP-API:t: huvudnyckeln når alla brevlådor, en
+`MAILBOX_N_API_KEY` når bara sin egen brevlåda och nekas på andra.
+Ge aldrig huvudnyckeln till någon annans agent.
+
+**Grok Bot:** öppna **Connect apps**, välj **Add a custom connector**,
+sätt typ **Remote HTTPS**, namn `agentmejl`, Server URL
+`https://<din-tunnel>/mcp` och lägg till headern `Authorization` med
+värdet `Bearer <nyckel>`. Spara med **Add plugin**. Du kan också be
+din Bot lägga till servern i chatten — nyckeln ska då in i det säkra
+nyckelkortet, aldrig som vanlig chatttext.
+
+**Claude Code:**
+
+```powershell
+claude mcp add --transport http agentmejl https://<din-tunnel>/mcp --header "Authorization: Bearer <nyckel>"
+```
+
+Claudes connector-katalog (claude.ai) kräver OAuth för tjänster som
+agerar på ett konto, så dit kommer agentmejl först med en molnversion.
+Fram till dess är det custom connector med nyckel som gäller där
+klienten stöder headers, som Grok Bot och Claude Code.
+
+En `server.json` för den officiella MCP Registryn ligger i repot. Den
+är inte publicerad än, och adressen i den är en platshållare
+(`example.com`): varje installation har sin egen tunneladress, så byt
+ut den mot din egen innan du publicerar eller delar den.
 
 ## HTTP-server med nyckel
 
@@ -154,6 +198,7 @@ POST /send
 POST /draft
 POST /mark
 POST /move
+POST /mcp   (MCP över Streamable HTTP, se MCP-avsnittet)
 ```
 
 `/mailboxes` listar namn och adresser, aldrig lösenord.
@@ -193,7 +238,8 @@ curl.exe -H "Authorization: Bearer DIN_NYCKEL" http://127.0.0.1:8765/list?limit=
 
 - Lösenord och API-nyckel finns bara i lokal `.env`
 - Skickande kräver godkännande via `AGENTMEJL_ALLOW_SEND=true`
-- HTTP kräver nyckel på varje anrop
+- HTTP och MCP kräver nyckel på varje anrop; MCP-verktygen har
+  samma räckvidd och skickespärrar som HTTP-API:t
 - En nyckel per person/agent: `MAILBOX_N_API_KEY` når bara sin egen
   brevlåda och går att stänga av utan att röra andra
 - Se [SECURITY.md](SECURITY.md)

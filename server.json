@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.hazzler78/agentmejl",
+  "title": "agentmejl",
+  "description": "Your agent reads and sends mail from your existing web-host mailbox. Password stays home.",
+  "version": "0.2.0",
+  "repository": {
+    "url": "https://github.com/hazzler78/agentmejl",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/hazzler78/agentmejl",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://example.com/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer key for your own agentmejl server. Replace example.com with your own tunnel address; every installation has its own URL.",
+          "value": "Bearer {api_key}",
+          "isRequired": true,
+          "isSecret": true,
+          "variables": {
+            "api_key": {
+              "description": "Your agentmejl API key: the master key, or a per-mailbox MAILBOX_N_API_KEY that only reaches one mailbox.",
+              "isRequired": true,
+              "isSecret": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

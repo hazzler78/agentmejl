@@ -19,6 +19,19 @@ Varje nyckel ska vara unik; servern vägrar starta om samma nyckel
 används på två ställen. Nycklar jämförs i konstant tid och skrivs
 aldrig ut i svar eller loggar.
 
+## MCP har samma spärrar som HTTP
+
+MCP över HTTP (`POST /mcp`) kräver samma Bearer-nyckel som HTTP-API:t,
+och nyckelns räckvidd gäller på samma sätt: en brevlådenyckel når bara
+sin egen brevlåda, även via MCP-verktygen. `send_mail` kräver samma
+skickespärr och timgräns som `/send`. Verktygsbeskrivningen säger att
+ägaren ska godkänna den exakta texten först, men det är en instruktion
+till agenten, inte en teknisk spärr — den tekniska spärren är
+`AGENTMEJL_ALLOW_SEND` / `MAILBOX_N_ALLOW_SEND`. Dela aldrig ut
+huvudnyckeln till en connector som någon annan styr; ge den agenten en
+egen brevlådenyckel. MCP över stdio har ingen nyckel: den processen
+körs av ägaren själv på den egna datorn.
+
 ## Skickande kräver godkännande
 
 Läsning är standard. Skickande kräver både giltig API-nyckel och

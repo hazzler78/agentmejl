@@ -1080,6 +1080,160 @@ class PerMailboxKeyTests(HttpHarness, unittest.TestCase):
             config.validate()
 
 
+class SharedAccessKeyTests(HttpHarness, unittest.TestCase):
+    """Personnyckel: Joseph når sin egen låda och de gemensamma."""
+
+    MASTER = "huvudnyckel-test"
+    GARETH = "gareth-nyckel-test"
+    JOSEPH = "joseph-nyckel-test"
+
+    def setUp(self):
+        self.fakes = {
+            "zoloread": FakeIMAP({"1": make_message(subject="Från zoloread")}),
+            "4days": FakeIMAP({"1": make_message(subject="Från 4days")}),
+            "doneunder": FakeIMAP({"1": make_message(subject="Från doneunder")}),
+            "joseph": FakeIMAP({"1": make_message(subject="Från joseph")}),
+            "ekonomi": FakeIMAP({"1": make_message(subject="Från ekonomi")}),
+            "hello": FakeIMAP({"1": make_message(subject="Från hello")}),
+            "books": FakeIMAP({"1": make_message(subject="Från books")}),
+        }
+        self.boxes = [
+            Config(name="zoloread", username="namn@example.com",
+                   password="hemligt1"),
+            Config(name="4days", username="mikael@example.com",
+                   password="hemligt2"),
+            Config(name="doneunder", username="gareth@example.com",
+                   password="hemligt3", mailbox_api_key=self.GARETH),
+            Config(name="joseph", username="joseph@example.com",
+                   password="hemligt4", allow_send_override=True),
+            Config(name="ekonomi", username="ekonomi@example.com",
+                   password="hemligt5", allow_send_override=True),
+            Config(name="hello", username="hello@example.com",
+                   password="hemligt6", allow_send_override=True),
+            Config(name="books", username="books@example.com",
+                   password="hemligt7", allow_send_override=True),
+        ]
+        self.grant = agentmejl.AccessGrant(
+            name="joseph", key=self.JOSEPH,
+            mailboxes=("joseph", "ekonomi", "hello", "books"),
+            default="joseph",
+        )
+        self.config = Config(
+            username="namn@example.com", password="hemligt1",
+            api_key=self.MASTER, http_port=0, name="zoloread",
+            mailboxes=self.boxes, allow_send=True,
+            access_grants=[self.grant],
+        )
+        self.start_server(self.config, self.fakes)
+
+    def tearDown(self):
+        self.stop_server()
+
+    def test_joseph_key_lists_own_and_shared(self):
+        status, payload = self.request("/mailboxes", key=self.JOSEPH)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [m["name"] for m in payload],
+            ["joseph", "ekonomi", "hello", "books"],
+        )
+        dumped = json.dumps(payload)
+        self.assertNotIn("hemligt", dumped)
+        self.assertNotIn(self.JOSEPH, dumped)
+
+    def test_joseph_default_is_own_mailbox(self):
+        status, payload = self.request("/list", key=self.JOSEPH)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["subject"], "Från joseph")
+
+    def test_joseph_reaches_shared_mailboxes(self):
+        for name, subject in (("ekonomi", "Från ekonomi"),
+                              ("hello", "Från hello"),
+                              ("books", "Från books"),
+                              ("joseph", "Från joseph")):
+            status, payload = self.request(f"/list?mailbox={name}", key=self.JOSEPH)
+            self.assertEqual(status, 200, name)
+            self.assertEqual(payload[0]["subject"], subject)
+
+    def test_joseph_denied_on_private_mailboxes(self):
+        for path in ("/list?mailbox=4days", "/list?mailbox=zoloread",
+                     "/check?mailbox=doneunder", "/folders?mailbox=4days"):
+            status, payload = self.request(path, key=self.JOSEPH)
+            self.assertEqual(status, 403, path)
+            self.assertIn("joseph", payload["error"])
+            self.assertIn("ekonomi", payload["error"])
+
+    def test_joseph_denied_on_post_to_private_mailbox(self):
+        status, _ = self.request("/send", key=self.JOSEPH, method="POST",
+                                 payload={"mailbox": "4days", "to": "x@y.se",
+                                          "subject": "Hej", "text": "x"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_joseph_can_send_from_shared_mailbox(self):
+        status, payload = self.request("/send", key=self.JOSEPH, method="POST",
+                                       payload={"mailbox": "hello", "to": "x@y.se",
+                                                "subject": "Hej", "text": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["mailbox"], "hello")
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_gareth_still_only_doneunder(self):
+        status, payload = self.request("/mailboxes", key=self.GARETH)
+        self.assertEqual([m["name"] for m in payload], ["doneunder"])
+        status, _ = self.request("/list?mailbox=joseph", key=self.GARETH)
+        self.assertEqual(status, 403)
+        status, _ = self.request("/list?mailbox=ekonomi", key=self.GARETH)
+        self.assertEqual(status, 403)
+
+    def test_master_still_reaches_everything(self):
+        status, payload = self.request("/mailboxes", key=self.MASTER)
+        self.assertEqual(
+            [m["name"] for m in payload],
+            ["zoloread", "4days", "doneunder", "joseph", "ekonomi",
+             "hello", "books"],
+        )
+        status, payload = self.request("/list?mailbox=ekonomi", key=self.MASTER)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload[0]["subject"], "Från ekonomi")
+
+    def test_config_parses_access_grant(self):
+        values = {
+            "ACCESS_1_NAME": "joseph",
+            "ACCESS_1_KEY": "joseph-nyckel",
+            "ACCESS_1_MAILBOXES": "joseph, ekonomi, hello, books",
+        }
+        grants = agentmejl._load_access_grants(
+            lambda key, default="": values.get(key, default))
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(grants[0].name, "joseph")
+        self.assertEqual(grants[0].mailboxes,
+                         ("joseph", "ekonomi", "hello", "books"))
+        self.assertEqual(grants[0].default, "joseph")
+        self.assertNotIn("joseph-nyckel", repr(grants[0]))
+
+    def test_unknown_access_mailbox_rejected(self):
+        config = Config(
+            username="a@b.se", password="x", api_key="huvud",
+            mailboxes=[Config(name="joseph", username="j@b.se", password="y")],
+            access_grants=[agentmejl.AccessGrant(
+                name="joseph", key="egen", mailboxes=("joseph", "saknas"),
+                default="joseph")],
+        )
+        with self.assertRaises(agentmejl.AgentmejlError):
+            config.validate()
+
+    def test_duplicate_access_key_rejected(self):
+        config = Config(
+            username="a@b.se", password="x", api_key="samma",
+            mailboxes=[Config(name="joseph", username="j@b.se", password="y")],
+            access_grants=[agentmejl.AccessGrant(
+                name="joseph", key="samma", mailboxes=("joseph",),
+                default="joseph")],
+        )
+        with self.assertRaises(agentmejl.AgentmejlError):
+            config.validate()
+
+
 def make_threaded_message(references, message_id="<sista@example.com>",
                           subject="Re: Hej"):
     return (
@@ -1401,6 +1555,36 @@ class HttpMcpTests(HttpHarness, unittest.TestCase):
             status, payload = exc.code, json.loads(exc.read())
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"]["code"], -32700)
+
+    def test_access_key_reaches_listed_mailboxes_over_mcp(self):
+        self.stop_server()
+        joseph = "joseph-nyckel-mcp"
+        self.fakes["joseph"] = FakeIMAP({
+            "1": make_message(subject="Från joseph"),
+        })
+        self.fakes["ekonomi"] = FakeIMAP({
+            "1": make_message(subject="Från ekonomi"),
+        })
+        self.boxes.extend([
+            Config(name="joseph", username="joseph@example.com",
+                   password="hemligt3"),
+            Config(name="ekonomi", username="ekonomi@example.com",
+                   password="hemligt4"),
+        ])
+        self.config.mailboxes = self.boxes
+        self.config.access_grants = [agentmejl.AccessGrant(
+            name="joseph", key=joseph,
+            mailboxes=("joseph", "ekonomi"), default="joseph",
+        )]
+        self.start_server(self.config, self.fakes)
+        listed = self.call_value("list_mail", {}, key=joseph)
+        self.assertEqual(listed[0]["subject"], "Från joseph")
+        shared = self.call_value("list_mail", {"mailbox": "ekonomi"}, key=joseph)
+        self.assertEqual(shared[0]["subject"], "Från ekonomi")
+        payload = self.call("list_mail", {"mailbox": "zoloread"}, key=joseph)
+        self.assertTrue(payload["result"]["isError"])
+        self.assertIn("joseph", payload["result"]["content"][0]["text"])
+        self.assertIn("ekonomi", payload["result"]["content"][0]["text"])
 
     def test_no_secrets_in_mcp_responses(self):
         for method, params in (

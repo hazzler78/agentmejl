@@ -86,6 +86,16 @@ MAILBOX_2_API_KEY=en-egen-lang-slumpnyckel
 MAILBOX_2_ALLOW_SEND=false
 ```
 
+Ska en person nå flera brevlådor, till exempel sin egen och några
+gemensamma, får personen en `ACCESS`-nyckel. Första namnet i
+`MAILBOXES` är standard när anropet inte anger `mailbox`:
+
+```env
+ACCESS_1_NAME=kollega
+ACCESS_1_KEY=en-egen-lang-slumpnyckel
+ACCESS_1_MAILBOXES=kollega,gemensam,info
+```
+
 För one.com är IMAP `imap.one.com:993` och SMTP `send.one.com:465`.
 
 4. Skapa en API-nyckel och lägg in den som `AGENTMEJL_API_KEY`:
@@ -142,6 +152,7 @@ Connector-adressen är då `https://<din-tunnel>/mcp`, och nyckeln går
 som header: `Authorization: Bearer <nyckel>`. Nyckelns räckvidd gäller
 exakt som för HTTP-API:t: huvudnyckeln når alla brevlådor, en
 `MAILBOX_N_API_KEY` når bara sin egen brevlåda och nekas på andra.
+En `ACCESS_N_KEY` når de brevlådor som står i `ACCESS_N_MAILBOXES`.
 Ge aldrig huvudnyckeln till någon annans agent.
 
 **Grok Bot:** öppna **Connect apps**, välj **Add a custom connector**,
@@ -241,7 +252,8 @@ curl.exe -H "Authorization: Bearer DIN_NYCKEL" http://127.0.0.1:8765/list?limit=
 - HTTP och MCP kräver nyckel på varje anrop; MCP-verktygen har
   samma räckvidd och skickespärrar som HTTP-API:t
 - En nyckel per person/agent: `MAILBOX_N_API_KEY` når bara sin egen
-  brevlåda och går att stänga av utan att röra andra
+  brevlåda; `ACCESS_N_KEY` kan nå flera namngivna brevlådor. Båda går
+  att stänga av utan att röra andra
 - Se [SECURITY.md](SECURITY.md)
 
 ## Tester

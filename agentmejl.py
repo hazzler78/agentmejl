@@ -7,6 +7,7 @@ Markera läst/oläst, flytta mejl, mappar och bilagor vid skick stöds.
 Skickande och utkast kräver API-nyckel. Skickande kräver dessutom
 AGENTMEJL_ALLOW_SEND=true (eller MAILBOX_N_ALLOW_SEND för en brevlåda).
 Huvudnyckeln når alla brevlådor; en MAILBOX_N_API_KEY når bara sin egen.
+En ACCESS_N-nyckel kan nå flera namngivna brevlådor.
 
 Bara Pythons standardbibliotek — inga pip-installationer behövs.
 
@@ -74,6 +75,25 @@ SENT_FOLDER_NAMES = ("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Skick
 # ---------------------------------------------------------------------------
 
 @dataclass
+class AccessGrant:
+    """En personnyckel som når flera namngivna brevlådor."""
+
+    name: str = "access"
+    key: str = field(default="", repr=False)
+    mailboxes: tuple = ()
+    # Används när anropet inte anger mailbox. Tom = första i mailboxes.
+    default: str = ""
+
+
+@dataclass(frozen=True)
+class KeyScope:
+    """Vilka brevlådor en nyckel når. mailboxes=None betyder alla."""
+
+    mailboxes: frozenset | None = None
+    default: str | None = None
+
+
+@dataclass
 class Config:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
@@ -94,6 +114,8 @@ class Config:
     # MAILBOX_N_ALLOW_SEND: True/False överstyr den globala spärren för
     # just den här brevlådan. None = den globala AGENTMEJL_ALLOW_SEND gäller.
     allow_send_override: bool | None = None
+    # ACCESS_N-nycklar: en personnyckel som når flera namngivna brevlådor.
+    access_grants: list = field(default_factory=list)
 
     def validate(self) -> None:
         boxes = self.mailboxes or [self]
@@ -104,17 +126,42 @@ class Config:
                 missing.append(f"{label}: USER")
             if not box.password:
                 missing.append(f"{label}: PASS")
+        grants = list(self.access_grants or [])
+        for grant in grants:
+            label = getattr(grant, "name", "access") or "access"
+            if not (grant.key or "").strip():
+                missing.append(f"{label}: KEY")
+            if not grant.mailboxes:
+                missing.append(f"{label}: MAILBOXES")
         if missing:
             raise AgentmejlError(
                 "Saknar inställning i .env: " + ", ".join(missing)
                 + ". Kopiera .env.example till .env och fyll i."
             )
+        known = {getattr(box, "name", "default") for box in boxes}
+        for grant in grants:
+            label = getattr(grant, "name", "access") or "access"
+            unknown = [name for name in grant.mailboxes if name not in known]
+            if unknown:
+                raise AgentmejlError(
+                    f"ACCESS {label} pekar på okänd brevlåda: "
+                    + ", ".join(unknown)
+                )
+            default = (grant.default or "").strip()
+            if default and default not in grant.mailboxes:
+                raise AgentmejlError(
+                    f"ACCESS {label} har standardbrevlåda {default} "
+                    "som inte finns i MAILBOXES."
+                )
         # Samma nyckel på två ställen gör det oklart vilken brevlåda den
         # öppnar. Hellre ett tydligt startfel än en tyst felkoppling.
         seen_keys = {}
         named_keys = [("AGENTMEJL_API_KEY", self.api_key)]
         named_keys += [
             (f"{box.name}: API_KEY", box.mailbox_api_key) for box in boxes
+        ]
+        named_keys += [
+            (f"ACCESS {grant.name}: KEY", grant.key) for grant in grants
         ]
         for label, key in named_keys:
             key = (key or "").strip()
@@ -131,7 +178,10 @@ class Config:
         has_mailbox_key = any(
             (box.mailbox_api_key or "").strip() for box in self.mailbox_list()
         )
-        if not self.api_key.strip() and not has_mailbox_key:
+        has_access_key = any(
+            (grant.key or "").strip() for grant in (self.access_grants or [])
+        )
+        if not self.api_key.strip() and not has_mailbox_key and not has_access_key:
             raise AgentmejlError(
                 "Saknar AGENTMEJL_API_KEY i .env. Servern startar inte utan nyckel."
             )
@@ -149,11 +199,17 @@ class Config:
                 return box
         raise MailboxNotFound(f"Okänd brevlåda: {wanted}")
 
-    def public_mailboxes(self, only: str | None = None) -> list[dict]:
+    def public_mailboxes(self, only=None) -> list[dict]:
+        if only is None:
+            allowed = None
+        elif isinstance(only, str):
+            allowed = {only}
+        else:
+            allowed = set(only)
         return [
             {"name": box.name, "address": box.username, "host": box.host}
             for box in self.mailbox_list()
-            if only is None or box.name == only
+            if allowed is None or box.name in allowed
         ]
 
 
@@ -256,6 +312,7 @@ def load_config(env_path: str | None = None) -> Config:
         smtp_port=first.smtp_port,
         allow_send=allow_send,
         mailboxes=mailboxes,
+        access_grants=_load_access_grants(get),
     )
     config.validate()
     return config
@@ -328,6 +385,42 @@ def _load_mailboxes(get) -> list:
         smtp_host=get("SMTP_HOST", DEFAULT_SMTP_HOST) or DEFAULT_SMTP_HOST,
         smtp_port=_parse_bool_port(get("SMTP_PORT"), "SMTP_PORT", DEFAULT_SMTP_PORT),
     )]
+
+
+def _split_mailbox_names(raw: str) -> tuple:
+    names = []
+    seen = set()
+    for part in (raw or "").split(","):
+        name = part.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return tuple(names)
+
+
+def _load_access_grants(get) -> list:
+    grants = []
+    index = 1
+    while True:
+        prefix = f"ACCESS_{index}_"
+        name = get(prefix + "NAME")
+        key = get(prefix + "KEY")
+        boxes = get(prefix + "MAILBOXES")
+        default = get(prefix + "DEFAULT")
+        if not any([name, key, boxes, default]):
+            break
+        mailbox_names = _split_mailbox_names(boxes)
+        grants.append(AccessGrant(
+            name=name or f"access{index}",
+            key=(key or "").strip(),
+            mailboxes=mailbox_names,
+            default=(default or "").strip() or (mailbox_names[0] if mailbox_names else ""),
+        ))
+        index += 1
+        if index > 50:
+            break
+    return grants
 
 
 # ---------------------------------------------------------------------------
@@ -1184,7 +1277,7 @@ def send_mail(app_config: Config, payload: dict, mailbox_factory,
 #   ChatGPT och andra som lägger till en custom connector med URL och
 #   Authorization-header. Nyckelns räckvidd gäller exakt som för
 #   HTTP-API:t: huvudnyckeln når alla brevlådor, en MAILBOX_N_API_KEY
-#   når bara sin egen.
+#   når bara sin egen, en ACCESS_N-nyckel når de namngivna lådorna.
 # ---------------------------------------------------------------------------
 
 MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -1194,7 +1287,7 @@ _MAILBOX_ARG = {
     "type": "string",
     "description": (
         "Brevlådans namn. Utelämna för standardbrevlådan. En nyckel som "
-        "är låst till en brevlåda når bara den; ett annat namn nekas."
+        "är låst till vissa brevlådor når bara dem; ett annat namn nekas."
     ),
 }
 _FOLDER_ARG = {
@@ -1370,9 +1463,9 @@ def _mcp_uid(arguments: dict) -> str:
 
 def mcp_call_tool(mailbox_factory, name: str, arguments: dict,
                   app_config: Config | None = None,
-                  scope: str | None = None,
+                  scope: KeyScope | None = None,
                   smtp_factory=None, limiter: SendLimiter | None = None):
-    """Kör ett MCP-verktyg. scope låser anropet till nyckelns brevlåda."""
+    """Kör ett MCP-verktyg. scope låser anropet till nyckelns brevlådor."""
     if not isinstance(arguments, dict):
         raise AgentmejlError("arguments måste vara ett objekt.")
     arguments = dict(arguments)
@@ -1431,7 +1524,7 @@ def mcp_call_tool(mailbox_factory, name: str, arguments: dict,
 
 def handle_mcp_message(mailbox_factory, message: dict,
                        app_config: Config | None = None,
-                       scope: str | None = None,
+                       scope: KeyScope | None = None,
                        smtp_factory=None,
                        limiter: SendLimiter | None = None) -> dict | None:
     """Hantera ett JSON-RPC-meddelande. Returnerar svar eller None (notis)."""
@@ -1551,21 +1644,24 @@ def api_key_matches(provided: str, expected: str) -> bool:
     )
 
 
-def resolve_key_scope(app_config: Config | None, provided: str) -> tuple[bool, str | None]:
-    """Avgör vad en API-nyckel får nå. Returnerar (giltig, brevlåda|None).
+def resolve_key_scope(app_config: Config | None, provided: str) -> tuple[bool, KeyScope | None]:
+    """Avgör vad en API-nyckel får nå. Returnerar (giltig, räckvidd|None).
 
-    Huvudnyckeln (AGENTMEJL_API_KEY) ger (True, None) = alla brevlådor,
-    precis som förut. En brevlådenyckel (MAILBOX_N_API_KEY) ger
-    (True, "<namn>") = bara den brevlådan. Fel nyckel ger (False, None).
+    Huvudnyckeln (AGENTMEJL_API_KEY) ger KeyScope med mailboxes=None =
+    alla brevlådor. En brevlådenyckel (MAILBOX_N_API_KEY) når bara sin
+    egen. En ACCESS_N-nyckel når de brevlådor som står i MAILBOXES.
+    Fel nyckel ger (False, None).
 
     Alla konfigurerade nycklar jämförs alltid, utan tidig utgång, så
     svarstiden inte läcker vilken nyckel som matchade.
     """
     master = (app_config.api_key if app_config else "") or ""
     boxes = app_config.mailbox_list() if app_config else []
+    grants = list(app_config.access_grants or []) if app_config else []
     provided_bytes = (provided or "").encode("utf-8")
     master_match = False
-    scope = None
+    matched_boxes = []
+    matched_grants = []
     if master.strip():
         master_match = hmac.compare_digest(
             provided_bytes, master.strip().encode("utf-8"))
@@ -1574,30 +1670,53 @@ def resolve_key_scope(app_config: Config | None, provided: str) -> tuple[bool, s
         if not key:
             continue
         if hmac.compare_digest(provided_bytes, key.encode("utf-8")):
-            if scope is None:
-                scope = box.name
+            matched_boxes.append(box.name)
+    for grant in grants:
+        key = (grant.key or "").strip()
+        if not key:
+            continue
+        if hmac.compare_digest(provided_bytes, key.encode("utf-8")):
+            matched_grants.append(grant)
     if master_match:
-        return True, None
-    if scope is not None:
-        return True, scope
+        return True, KeyScope(mailboxes=None)
+    if matched_boxes or matched_grants:
+        names = set(matched_boxes)
+        default = matched_boxes[0] if matched_boxes else None
+        for grant in matched_grants:
+            names.update(grant.mailboxes)
+            if default is None:
+                default = grant.default or (
+                    grant.mailboxes[0] if grant.mailboxes else None
+                )
+        return True, KeyScope(mailboxes=frozenset(names), default=default)
     return False, None
 
 
-def _scoped_mailbox_name(scope: str | None, requested) -> str | None:
+def _scoped_mailbox_name(scope: KeyScope | None, requested) -> str | None:
     """Brevlådan anropet ska gå till, givet nyckelns räckvidd.
 
     Utan räckvidd (huvudnyckel) gäller det som begärdes. Med räckvidd
-    landar anrop utan brevlåda i nyckelns egen, och anrop mot en annan
-    brevlåda nekas med 403.
+    landar anrop utan brevlåda i nyckelns standardbrevlåda, och anrop
+    mot en brevlåda utanför räckvidden nekas med 403.
     """
-    if scope is None:
+    if scope is None or scope.mailboxes is None:
         return requested
-    if requested and str(requested).strip() != scope:
+    wanted = str(requested).strip() if requested else ""
+    if not wanted:
+        return scope.default
+    if wanted not in scope.mailboxes:
+        if len(scope.mailboxes) == 1:
+            only = next(iter(scope.mailboxes))
+            raise ForbiddenMailbox(
+                "Den här API-nyckeln gäller bara brevlådan "
+                f"{only}."
+            )
+        allowed = ", ".join(sorted(scope.mailboxes))
         raise ForbiddenMailbox(
-            "Den här API-nyckeln gäller bara brevlådan "
-            f"{scope}."
+            "Den här API-nyckeln gäller bara brevlådorna "
+            f"{allowed}."
         )
-    return scope
+    return wanted
 
 
 def _parse_positive_int(raw: str | None, default: int, name: str) -> int:
@@ -1619,10 +1738,10 @@ def _require_uid(uid: str) -> str:
 
 
 def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config | None = None,
-                    scope: str | None = None) -> tuple[int, object]:
+                    scope: KeyScope | None = None) -> tuple[int, object]:
     """Hantera ett autentiserat GET-anrop. Returnerar (status, JSON-värde).
 
-    scope är brevlådan nyckeln är låst till, eller None för huvudnyckeln.
+    scope är nyckelns räckvidd, eller None för huvudnyckeln.
     """
     parts = [p for p in path.split("/") if p]
 
@@ -1635,7 +1754,8 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
     if parts == ["mailboxes"]:
         if app_config is None:
             return 200, []
-        return 200, app_config.public_mailboxes(only=scope)
+        only = None if scope is None or scope.mailboxes is None else scope.mailboxes
+        return 200, app_config.public_mailboxes(only=only)
 
     mailbox_name = _scoped_mailbox_name(scope, q("mailbox"))
     if app_config is not None:
@@ -1683,10 +1803,10 @@ def handle_http_get(mailbox_factory, path: str, query: dict, app_config: Config 
 
 def handle_http_post(app_config: Config, mailbox_factory, path: str, payload: dict,
                      smtp_factory=None, limiter: SendLimiter | None = None,
-                     scope: str | None = None) -> tuple[int, object]:
+                     scope: KeyScope | None = None) -> tuple[int, object]:
     parts = [p for p in path.split("/") if p]
-    if scope is not None:
-        # Lås anropet till nyckelns brevlåda innan något annat händer.
+    if scope is not None and scope.mailboxes is not None:
+        # Lås anropet till nyckelns brevlådor innan något annat händer.
         payload = dict(payload)
         payload["mailbox"] = _scoped_mailbox_name(scope, payload.get("mailbox"))
     if parts == ["draft"]:
@@ -1738,8 +1858,9 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
     """Bygg en request-handler som kräver Bearer-nyckel på varje anrop.
 
     Huvudnyckeln når alla brevlådor. En brevlådenyckel
-    (MAILBOX_N_API_KEY) når bara sin egen brevlåda; anrop mot en annan
-    ger 403, anrop utan brevlåda landar i nyckelns egen.
+    (MAILBOX_N_API_KEY) når bara sin egen brevlåda. En ACCESS_N-nyckel
+    når de brevlådor som står i MAILBOXES. Anrop mot en annan ger 403,
+    anrop utan brevlåda landar i nyckelns standardbrevlåda.
     """
     if app_config is None:
         app_config = Config(api_key=api_key)
@@ -1811,7 +1932,7 @@ def make_http_handler(api_key: str, mailbox_factory, app_config: Config | None =
             self._send_json(
                 200, responses if isinstance(payload, list) else responses[0])
 
-        def _key_scope(self) -> tuple[bool, str | None]:
+        def _key_scope(self) -> tuple[bool, KeyScope | None]:
             provided = extract_bearer_token(self.headers.get("Authorization"))
             return resolve_key_scope(app_config, provided)
 

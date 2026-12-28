@@ -320,6 +320,8 @@ class McpTests(unittest.TestCase):
             "check_mailbox", "list_mail", "read_mail", "search_mail",
             "list_folders", "list_attachments", "save_draft", "send_mail",
             "mark_mail", "move_mail",
+            "check_calendar", "list_events", "create_event",
+            "update_event", "delete_event", "free_slots",
         ])
 
     def test_tools_call_list_mail_and_legacy_alias(self):
@@ -1343,7 +1345,14 @@ class HttpMcpTests(HttpHarness, unittest.TestCase):
         "check_mailbox", "list_mail", "read_mail", "search_mail",
         "list_folders", "list_attachments", "save_draft", "send_mail",
         "mark_mail", "move_mail",
+        "check_calendar", "list_events", "create_event",
+        "update_event", "delete_event", "free_slots",
     ]
+    READ_ONLY_TOOLS = {
+        "check_mailbox", "list_mail", "read_mail", "search_mail",
+        "list_folders", "list_attachments",
+        "check_calendar", "list_events", "free_slots",
+    }
 
     def setUp(self):
         self.fakes = {
@@ -1415,10 +1424,10 @@ class HttpMcpTests(HttpHarness, unittest.TestCase):
             self.assertIn("destructiveHint", tool["annotations"])
             self.assertIn("mailbox", tool["inputSchema"]["properties"])
         by_name = {t["name"]: t for t in tools}
-        for name in self.EXPECTED_TOOLS[:6]:
-            self.assertTrue(by_name[name]["annotations"]["readOnlyHint"], name)
-        for name in self.EXPECTED_TOOLS[6:]:
-            self.assertFalse(by_name[name]["annotations"]["readOnlyHint"], name)
+        for name in self.EXPECTED_TOOLS:
+            self.assertEqual(
+                by_name[name]["annotations"]["readOnlyHint"],
+                name in self.READ_ONLY_TOOLS, name)
         self.assertIn("godkänt den exakta texten",
                       by_name["send_mail"]["description"])
 

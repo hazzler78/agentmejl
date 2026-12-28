@@ -14,6 +14,8 @@ Det här kan agentmejl i dag:
 - markera läst eller oläst
 - lista mappar och läsa i valfri mapp
 - flytta mejl
+- lista, boka, ändra och ta bort kalenderhändelser och hitta
+  lediga tider via CalDAV, när kalendern slagits på per brevlåda
 - köra som MCP-server över stdio och över HTTP (`POST /mcp`),
   så Grok Bot, Claude och andra kan lägga till den som connector
 - köra som HTTP-server med API-nyckel
@@ -98,6 +100,44 @@ ACCESS_1_MAILBOXES=kollega,gemensam,info
 
 För one.com är IMAP `imap.one.com:993` och SMTP `send.one.com:465`.
 
+### Kalender
+
+Vill du att agenten ska kunna boka i din kalender? Slå på kalendern
+för brevlådan i `.env`:
+
+```env
+MAILBOX_1_CALENDAR=true
+```
+
+Det är allt som behövs hos one.com: agentmejl använder samma
+användarnamn och lösenord som mejlen mot `caldav.one.com` (one.com:s
+egen CalDAV-server) och hittar kalendern automatiskt. Lösenordet
+ligger kvar i din lokala `.env` och lämnar aldrig datorn. En
+brevlådenyckel når bara sin egen brevlådas kalender — `403` på andra,
+precis som för mejlen — och huvudnyckeln når alla.
+
+Testa anslutningen:
+
+```powershell
+python agentmejl.py --mailbox arbete calendar-check
+python agentmejl.py --mailbox arbete calendar-list --days 7
+```
+
+Hittar den automatiska upptäckten ingen kalender: logga in i
+webmailen, öppna kalenderinställningarna, kopiera kalenderns
+CalDAV-URL ("Visa CalDAV-URL") och lägg in den som
+`MAILBOX_1_CALENDAR_URL` i `.env`. För andra webbhotell går servern
+att ställa in med `MAILBOX_1_CALDAV_URL`. Har du bara en brevlåda
+heter raderna `CALENDAR=true`, `CALDAV_URL` och `CALENDAR_URL`.
+
+Tider anges i ISO 8601. Utan tidszon tolkas de som
+Europe/Stockholm, och svaren ges i Europe/Stockholm.
+Återkommande händelser expanderas till förekomster i intervallet,
+med samma väggklocka över sommartidsbyten. Deltagare skrivs in i
+händelsen, men agentmejl skickar ingen inbjudan via mejl; om
+kalenderservern själv skickar inbjudningar beror på webbhotellet
+och är inte verifierat för one.com.
+
 4. Skapa en API-nyckel och lägg in den som `AGENTMEJL_API_KEY`:
 
 ```powershell
@@ -132,7 +172,11 @@ och över HTTP (Streamable HTTP) för agenter i molnet.
 
 MCP-verktygen är `check_mailbox`, `list_mail`, `read_mail`,
 `search_mail`, `list_folders` och `list_attachments` (skrivskyddade)
-samt `save_draft`, `send_mail`, `mark_mail` och `move_mail`. Varje
+samt `save_draft`, `send_mail`, `mark_mail` och `move_mail`.
+Kalenderverktygen är `check_calendar`, `list_events` och
+`free_slots` (skrivskyddade) samt `create_event`, `update_event`
+och `delete_event`. De arbetar i brevlådans egen kalender hos
+webbhotellet och kräver att kalendern är påslagen i `.env`. Varje
 verktyg tar en valfri `mailbox`-parameter. Läsning markerar aldrig mejl
 som lästa. `send_mail` kräver samma spärrar som HTTP-API:t
 (`AGENTMEJL_ALLOW_SEND` eller `MAILBOX_N_ALLOW_SEND`, högst 20 mejl per
@@ -209,6 +253,12 @@ POST /send
 POST /draft
 POST /mark
 POST /move
+GET  /calendar/check
+GET  /calendar/events?start=2026-12-29T00:00:00&end=2026-12-30T00:00:00
+GET  /calendar/free?start=...&end=...&duration_minutes=30
+POST /calendar/events            {"mailbox": "arbete", "title": "Möte", "start": "2026-12-29T11:00:00", "end": "2026-12-29T12:00:00"}
+POST /calendar/events/update     {"mailbox": "arbete", "uid": "...", "start": "...", "end": "..."}
+POST /calendar/events/delete     {"mailbox": "arbete", "uid": "..."}
 POST /mcp   (MCP över Streamable HTTP, se MCP-avsnittet)
 ```
 
@@ -262,8 +312,8 @@ curl.exe -H "Authorization: Bearer DIN_NYCKEL" http://127.0.0.1:8765/list?limit=
 python -m unittest discover -s tests -v
 ```
 
-Testerna kör mot fejkad IMAP och SMTP och behöver varken nätverk eller
-lösenord.
+Testerna kör mot fejkad IMAP, SMTP och CalDAV och behöver varken
+nätverk eller lösenord.
 
 ## Licens
 

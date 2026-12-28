@@ -1329,9 +1329,14 @@ def send_mail(app_config: Config, payload: dict, mailbox_factory,
 # Europe/Stockholm. Svar ges i Europe/Stockholm med UTC-offset.
 # Återkommande händelser (RRULE) expanderas till förekomster i det
 # begärda intervallet, med väggklockan bevarad över sommartidsbyten.
-# Deltagare skrivs in i händelsen (ATTENDEE), men agentmejl skickar
-# ingen inbjudan via mejl; om servern själv skickar inbjudningar beror
-# på webbhotellet och är inte verifierat för one.com.
+# Deltagare skrivs in i händelsen (ATTENDEE). Dessutom skickar
+# agentmejl en riktig inbjudan via mejl (METHOD:REQUEST, samma UID
+# som CalDAV-händelsen) när en händelse skapas eller deltagarna
+# ändras, och en avbokning (METHOD:CANCEL) när den tas bort —
+# men bara genom samma sändspärr som vanlig mejl
+# (AGENTMEJL_ALLOW_SEND / MAILBOX_N_ALLOW_SEND). Är skickande
+# avstängt skapas händelsen ändå och svaret säger att ingen
+# inbjudan skickades.
 # ---------------------------------------------------------------------------
 
 DEFAULT_CALDAV_URL = "https://caldav.one.com"
@@ -1480,13 +1485,20 @@ def build_event_ics(uid: str, title: str, start_utc, end_utc,
                     description: str = "", location: str = "",
                     attendees=None, organizer_email: str = "",
                     sequence: int = 0, rrule: str = "",
-                    dtstamp=None) -> str:
+                    dtstamp=None, method: str = "") -> str:
+    # method="" (standard) är CalDAV-lagring: RFC 4791 vill inte ha
+    # någon METHOD-rad i det som PUT:as till servern. METHOD:REQUEST
+    # och METHOD:CANCEL hör hemma i mejlinbjudningar (iTIP).
+    method = (method or "").strip().upper()
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
         "PRODID:-//agentmejl//kalender//SV",
         "CALSCALE:GREGORIAN",
-        "METHOD:PUBLISH",
+    ]
+    if method:
+        lines.append(f"METHOD:{method}")
+    lines += [
         "BEGIN:VEVENT",
         f"UID:{uid}",
         f"DTSTAMP:{_format_ics_utc(dtstamp or datetime.datetime.now(datetime.timezone.utc))}",
@@ -1495,6 +1507,8 @@ def build_event_ics(uid: str, title: str, start_utc, end_utc,
         f"SUMMARY:{_ics_escape(title)}",
         f"SEQUENCE:{int(sequence)}",
     ]
+    if method == "CANCEL":
+        lines.append("STATUS:CANCELLED")
     if description:
         lines.append(f"DESCRIPTION:{_ics_escape(description)}")
     if location:
@@ -2127,20 +2141,65 @@ class CalDAVClient:
             raise CalendarError(
                 f"Kalenderservern svarade {status} när händelsen "
                 "skulle ändras.")
-        return self._event_result(uid, fields)
+        result = self._event_result(uid, fields, sequence=int(
+            old.get("sequence", 0)) + 1)
+        # Operationslagret jämför mot de gamla deltagarna för att
+        # avgöra om en ny inbjudan ska skickas.
+        result["previous_attendees"] = _clean_attendees(
+            old.get("attendees", []))
+        return result
 
     def delete_event(self, uid: str) -> dict:
         found = self._find_event(uid)
         if not found:
             raise AgentmejlError(f"Hittade ingen händelse med uid {uid}.")
-        href, etag, _ = found
+        href, etag, data = found
+        # Tolka händelsen före borttagning, så operationslagret kan
+        # skicka en avbokning (METHOD:CANCEL) till deltagarna.
+        old_fields = None
+        try:
+            events = parse_ics_events(data)
+        except CalendarError:
+            events = []
+        if events:
+            old = events[0]
+            if old.get("all_day"):
+                old_start = _stockholm_local_to_utc(
+                    datetime.datetime.combine(
+                        old["start"], datetime.time.min))
+                old_end = _stockholm_local_to_utc(
+                    datetime.datetime.combine(
+                        old["end"], datetime.time.min))
+            else:
+                old_start, old_end = old["start"], old["end"]
+            old_fields = {
+                "title": old.get("title", ""),
+                "start": old_start,
+                "end": old_end,
+                "description": old.get("description", ""),
+                "location": old.get("location", ""),
+                "attendees": _clean_attendees(old.get("attendees", [])),
+                "sequence": int(old.get("sequence", 0)) + 1,
+            }
         headers = {"If-Match": etag} if etag else {}
         status, _, _ = self._request("DELETE", href, None, headers)
         if status not in (200, 204):
             raise CalendarError(
                 f"Kalenderservern svarade {status} när händelsen "
                 "skulle tas bort.")
-        return {"deleted": True, "uid": uid}
+        result = {"deleted": True, "uid": uid}
+        if old_fields is not None:
+            result.update({
+                "title": old_fields["title"],
+                "start": _format_stockholm(old_fields["start"]),
+                "end": _format_stockholm(old_fields["end"]),
+                "description": old_fields["description"],
+                "location": old_fields["location"],
+                "attendees": old_fields["attendees"],
+                "sequence": old_fields["sequence"],
+                "timezone": CALENDAR_TIMEZONE,
+            })
+        return result
 
     def free_slots(self, range_start, range_end,
                    duration_minutes: int = 30) -> list[dict]:
@@ -2173,8 +2232,12 @@ class CalDAVClient:
             cursor = max(cursor, end)
         return slots
 
-    def _event_result(self, uid: str, fields: dict) -> dict:
-        result = {
+    def _event_result(self, uid: str, fields: dict,
+                      sequence: int = 0) -> dict:
+        # Ingen "note" om inbjudningar här: operationslagret skickar
+        # inbjudan/avbokning via mejl och sätter result["invitation"]
+        # (och "note" när ingen inbjudan gick iväg).
+        return {
             "uid": uid,
             "title": fields["title"],
             "start": _format_stockholm(fields["start"]),
@@ -2182,15 +2245,9 @@ class CalDAVClient:
             "description": fields.get("description", ""),
             "location": fields.get("location", ""),
             "attendees": _clean_attendees(fields.get("attendees")),
+            "sequence": int(sequence),
             "timezone": CALENDAR_TIMEZONE,
         }
-        if result["attendees"]:
-            result["note"] = (
-                "Deltagarna står i händelsen, men agentmejl skickar "
-                "ingen inbjudan via mejl. Om kalenderservern själv "
-                "skickar inbjudningar beror på webbhotellet."
-            )
-        return result
 
 
 # --- Kalenderoperationer (samma spärrar som mejl) --------------------------
@@ -2253,6 +2310,204 @@ def _range_from_payload(payload: dict):
     return start, end
 
 
+# --- Inbjudningar via mejl (iTIP: REQUEST/CANCEL) ---------------------------
+#
+# CalDAV-händelsen är sanningen i ägarens kalender; mejlet är hur
+# deltagarna får veta. Inbjudan bär samma UID som CalDAV-händelsen,
+# så mottagarens kalenderprogram kan visa Tacka ja/nej och matcha
+# senare uppdateringar och avbokningar mot samma händelse.
+
+def _send_gate_open(app_config: Config, box_cfg) -> bool:
+    """Samma spärr som send_mail: per-brevlåda först, annars global."""
+    allowed = box_cfg.allow_send_override
+    if allowed is None:
+        allowed = app_config.allow_send
+    return bool(allowed)
+
+
+def _invitation_recipients(box_cfg, attendees) -> tuple[list, list]:
+    """Dela deltagare i (mottagare, överhoppade).
+
+    Mottagare har giltig e-post, är inte arrangören själv och
+    förekommer en gång. Överhoppade saknar giltig e-postadress.
+    """
+    recipients: list[dict] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    organizer = (box_cfg.username or "").strip().lower()
+    for item in attendees or []:
+        if isinstance(item, dict):
+            email_addr = str(item.get("email") or "").strip()
+            name = str(item.get("name") or "").strip()
+        else:
+            email_addr = str(item or "").strip()
+            name = ""
+        if "@" not in email_addr or " " in email_addr:
+            skipped.append(name or email_addr or "(deltagare utan namn)")
+            continue
+        key = email_addr.lower()
+        if key == organizer or key in seen:
+            continue
+        seen.add(key)
+        recipients.append({"email": email_addr, "name": name})
+    return recipients, skipped
+
+
+def _attendee_emails(attendees) -> set:
+    emails = set()
+    for item in attendees or []:
+        email_addr = item.get("email") if isinstance(item, dict) else item
+        email_addr = str(email_addr or "").strip().lower()
+        if email_addr:
+            emails.add(email_addr)
+    return emails
+
+
+def build_invitation_message(box_cfg, fields: dict, method: str,
+                             sequence: int, recipients: list):
+    """Bygg inbjudnings-/avbokningsmejlet med text/calendar-del.
+
+    fields har uid, title, start/end som UTC-datetimes, description,
+    location. Kalenderdelen får METHOD:REQUEST eller METHOD:CANCEL
+    och samma UID som CalDAV-händelsen.
+    """
+    ics = build_event_ics(
+        uid=fields["uid"], title=fields["title"],
+        start_utc=fields["start"], end_utc=fields["end"],
+        description=fields.get("description", ""),
+        location=fields.get("location", ""),
+        attendees=recipients,
+        organizer_email=box_cfg.username,
+        sequence=sequence, method=method,
+    )
+    title = str(fields["title"]).replace("\r", " ").replace("\n", " ")
+    start_local = _to_stockholm(fields["start"])
+    end_local = _to_stockholm(fields["end"])
+    when = (f"{start_local.strftime('%Y-%m-%d %H:%M')} – "
+            f"{end_local.strftime('%Y-%m-%d %H:%M')} "
+            f"({CALENDAR_TIMEZONE})")
+    if method == "CANCEL":
+        subject = f"Avbokat: {title}"
+        first_line = f"Mötet är avbokat: {title}"
+        filename = "avbokning.ics"
+    else:
+        subject = f"Inbjudan: {title}"
+        first_line = f"Du är inbjuden till: {title}"
+        filename = "inbjudan.ics"
+    body_lines = [first_line, f"Tid: {when}"]
+    if fields.get("location"):
+        body_lines.append(f"Plats: {fields['location']}")
+    if fields.get("description"):
+        body_lines += ["", str(fields["description"])]
+    body_lines += ["", "Kalenderinbjudan finns bifogad. Svara med "
+                       "Tacka ja eller Tacka nej i ditt kalenderprogram."]
+    msg = EmailMessage()
+    msg["From"] = box_cfg.username
+    msg["To"] = ", ".join(r["email"] for r in recipients)
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(
+        domain=box_cfg.username.split("@")[-1])
+    msg.set_content("\n".join(body_lines) + "\n")
+    msg.add_alternative(ics, subtype="calendar")
+    part = msg.get_payload()[-1]
+    part.set_param("method", method, header="Content-Type")
+    part.set_param("name", filename, header="Content-Type")
+    part.add_header("Content-Disposition", "attachment",
+                    filename=filename)
+    return msg
+
+
+def send_event_invitation(app_config: Config, box_cfg, fields: dict,
+                          method: str, sequence: int,
+                          mailbox_factory=None, smtp_factory=None,
+                          limiter: SendLimiter | None = None) -> dict:
+    """Skicka inbjudan (REQUEST) eller avbokning (CANCEL) via mejl.
+
+    Går genom exakt samma sändspärr och tak som send_mail och höjer
+    aldrig för spärr- eller SMTP-fel. Svaret säger ärligt om mejlet
+    gick iväg, till vilka, vilka som hoppades över och varför inte.
+    Lösenordet finns aldrig i svaret.
+    """
+    noun = "inbjudan" if method == "REQUEST" else "avbokning"
+    recipients, skipped = _invitation_recipients(
+        box_cfg, fields.get("attendees"))
+    report = {"sent": False, "method": method,
+              "to": [r["email"] for r in recipients],
+              "skipped": skipped}
+    if not recipients:
+        report["reason"] = (
+            f"Ingen {noun} skickades: inga deltagare med giltig "
+            "e-postadress att skicka till.")
+        return report
+    if not _send_gate_open(app_config, box_cfg):
+        report["reason"] = (
+            f"Ingen {noun} skickades: skickande är avstängt för den "
+            "här brevlådan. Sätt AGENTMEJL_ALLOW_SEND=true i .env, "
+            "eller MAILBOX_N_ALLOW_SEND=true för just den brevlådan.")
+        return report
+    if limiter is not None:
+        try:
+            limiter.check(box_cfg.name)
+        except AgentmejlError as exc:
+            report["reason"] = f"Ingen {noun} skickades: {exc}"
+            return report
+    message = build_invitation_message(
+        box_cfg, fields, method, sequence, recipients)
+    try:
+        send_smtp(box_cfg, message, smtp_factory=smtp_factory)
+    except Exception as exc:
+        if limiter is not None:
+            limiter.rollback(box_cfg.name)
+        report["reason"] = (
+            f"{noun.capitalize()} kunde inte skickas "
+            f"({exc.__class__.__name__}).")
+        return report
+    if mailbox_factory is not None:
+        # Spara i Skickat, bäst det går — samma vana som send_mail.
+        try:
+            with call_mailbox_factory(mailbox_factory,
+                                      box_cfg.name) as box:
+                folder = box.find_folder(SENT_FOLDER_NAMES)
+                box.append_message(folder, message.as_bytes(),
+                                   flags="\\Seen")
+        except Exception:
+            pass
+    report["sent"] = True
+    return report
+
+
+def _invitation_not_sent(box_cfg, attendees, method: str,
+                         reason: str) -> dict:
+    recipients, skipped = _invitation_recipients(box_cfg, attendees)
+    return {"sent": False, "method": method,
+            "to": [r["email"] for r in recipients],
+            "skipped": skipped, "reason": reason}
+
+
+def _invitation_fields(result: dict) -> dict | None:
+    """Inbjudningsfält (UTC-tider) ur ett händelsesvar, annars None."""
+    if not result.get("start") or not result.get("end"):
+        return None
+    return {
+        "uid": result["uid"],
+        "title": result.get("title", ""),
+        "start": parse_datetime_input(result["start"], "start"),
+        "end": parse_datetime_input(result["end"], "end"),
+        "description": result.get("description", ""),
+        "location": result.get("location", ""),
+        "attendees": result.get("attendees") or [],
+    }
+
+
+def _apply_invitation(result: dict, invitation: dict) -> None:
+    result["invitation"] = invitation
+    if invitation.get("sent"):
+        result.pop("note", None)
+    elif result.get("attendees"):
+        result["note"] = invitation.get("reason", "")
+
+
 def check_calendar(app_config: Config, payload: dict,
                    calendar_factory=None) -> dict:
     box_cfg, client = _calendar_client(app_config, payload, calendar_factory)
@@ -2275,16 +2530,31 @@ def list_events(app_config: Config, payload: dict,
 
 
 def create_event(app_config: Config, payload: dict,
-                 calendar_factory=None) -> dict:
+                 calendar_factory=None, mailbox_factory=None,
+                 smtp_factory=None, limiter=None) -> dict:
     box_cfg, client = _calendar_client(app_config, payload, calendar_factory)
     fields = _event_fields_from_payload(payload, require_all=True)
     result = client.create_event(fields)
     result["mailbox"] = box_cfg.name
+    inv_fields = _invitation_fields(result)
+    if inv_fields is not None:
+        invitation = send_event_invitation(
+            app_config, box_cfg, inv_fields, "REQUEST",
+            result.get("sequence", 0),
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
+    else:
+        invitation = _invitation_not_sent(
+            box_cfg, result.get("attendees"), "REQUEST",
+            "Ingen inbjudan skickades: händelsens tider kunde inte "
+            "läsas ur svaret från kalenderservern.")
+    _apply_invitation(result, invitation)
     return result
 
 
 def update_event(app_config: Config, payload: dict,
-                 calendar_factory=None) -> dict:
+                 calendar_factory=None, mailbox_factory=None,
+                 smtp_factory=None, limiter=None) -> dict:
     box_cfg, client = _calendar_client(app_config, payload, calendar_factory)
     uid = str(payload.get("uid") or "").strip()
     if not uid:
@@ -2295,17 +2565,53 @@ def update_event(app_config: Config, payload: dict,
         raise AgentmejlError("Inget att ändra: ange minst ett fält.")
     result = client.update_event(uid, changes)
     result["mailbox"] = box_cfg.name
+    previous = result.pop("previous_attendees", None)
+    attendees_changed = (
+        previous is not None
+        and _attendee_emails(previous)
+        != _attendee_emails(result.get("attendees")))
+    inv_fields = _invitation_fields(result)
+    if attendees_changed and inv_fields is not None:
+        invitation = send_event_invitation(
+            app_config, box_cfg, inv_fields, "REQUEST",
+            result.get("sequence", 0),
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
+    elif attendees_changed:
+        invitation = _invitation_not_sent(
+            box_cfg, result.get("attendees"), "REQUEST",
+            "Ingen inbjudan skickades: händelsens tider kunde inte "
+            "läsas ur svaret från kalenderservern.")
+    else:
+        invitation = _invitation_not_sent(
+            box_cfg, result.get("attendees"), "REQUEST",
+            "Ingen ny inbjudan skickades: deltagarna ändrades inte.")
+    _apply_invitation(result, invitation)
     return result
 
 
 def delete_event(app_config: Config, payload: dict,
-                 calendar_factory=None) -> dict:
+                 calendar_factory=None, mailbox_factory=None,
+                 smtp_factory=None, limiter=None) -> dict:
     box_cfg, client = _calendar_client(app_config, payload, calendar_factory)
     uid = str(payload.get("uid") or "").strip()
     if not uid:
         raise AgentmejlError("Saknar uid för händelsen som ska tas bort.")
     result = client.delete_event(uid)
     result["mailbox"] = box_cfg.name
+    inv_fields = _invitation_fields(result)
+    if inv_fields is not None:
+        invitation = send_event_invitation(
+            app_config, box_cfg, inv_fields, "CANCEL",
+            result.get("sequence", 1),
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
+    else:
+        invitation = _invitation_not_sent(
+            box_cfg, [], "CANCEL",
+            "Ingen avbokning skickades: händelsens uppgifter kunde "
+            "inte läsas före borttagningen.")
+    _apply_invitation(result, invitation)
     return result
 
 
@@ -2401,7 +2707,9 @@ _ATTENDEES_ARG = {
     "type": "array",
     "description": (
         "Deltagare: mejladresser eller {email, name}. De skrivs in i "
-        "händelsen; agentmejl skickar ingen inbjudan via mejl."
+        "händelsen och får en inbjudan via mejl om skickande är "
+        "påslaget för brevlådan; svaret (invitation) säger om den "
+        "skickades och till vilka."
     ),
     "items": {"type": ["string", "object"]},
 }
@@ -2537,8 +2845,10 @@ MCP_TOOLS = [
         "Boka en händelse i brevlådans kalender — alltså ägarens "
         "riktiga kalender hos webbhotellet, inte en annan kalender. "
         "Tider i ISO 8601; utan tidszon Europe/Stockholm. Deltagare "
-        "skrivs in i händelsen men agentmejl skickar ingen inbjudan "
-        "via mejl. Boka bara när ägaren bett om det.",
+        "med e-postadress får en riktig inbjudan via mejl från "
+        "brevlådans adress (om skickande är påslaget i serverns "
+        ".env); svaret i fältet invitation säger om inbjudan "
+        "skickades och till vilka. Boka bara när ägaren bett om det.",
         {"mailbox": _MAILBOX_ARG,
          "title": {"type": "string", "description": "Händelsens titel."},
          "start": _DATETIME_ARG, "end": _DATETIME_ARG,
@@ -2553,7 +2863,9 @@ MCP_TOOLS = [
     _mcp_tool(
         "update_event", "Ändra kalenderhändelse",
         "Ändra en händelse med uid från list_events. Ange bara fälten "
-        "som ska ändras; resten behålls.",
+        "som ska ändras; resten behålls. Ändras deltagarna skickas "
+        "en ny inbjudan via mejl (samma spärr som vid bokning); "
+        "svaret i fältet invitation säger vad som skickades.",
         {"mailbox": _MAILBOX_ARG,
          "uid": {"type": "string", "description": "Händelsens uid."},
          "title": {"type": "string", "description": "Ny titel."},
@@ -2566,8 +2878,10 @@ MCP_TOOLS = [
     ),
     _mcp_tool(
         "delete_event", "Ta bort kalenderhändelse",
-        "Ta bort en händelse med uid från list_events. Använd bara "
-        "när ägaren ber om det.",
+        "Ta bort en händelse med uid från list_events. Deltagarna "
+        "får en avbokning via mejl (om skickande är påslaget); "
+        "svaret i fältet invitation säger om den skickades. "
+        "Använd bara när ägaren ber om det.",
         {"mailbox": _MAILBOX_ARG,
          "uid": {"type": "string", "description": "Händelsens uid."}},
         required=("uid",),
@@ -2638,8 +2952,13 @@ def mcp_call_tool(mailbox_factory, name: str, arguments: dict,
             "delete_event": delete_event,
             "free_slots": free_slots,
         }[name]
+        extra = {}
+        if name in ("create_event", "update_event", "delete_event"):
+            # Inbjudningar/avbokningar går via brevlådans egen sändväg.
+            extra = {"mailbox_factory": mailbox_factory,
+                     "smtp_factory": smtp_factory, "limiter": limiter}
         return handler(app_config, arguments,
-                       calendar_factory=calendar_factory)
+                       calendar_factory=calendar_factory, **extra)
 
     if name in ("save_draft", "send_mail", "mark_mail", "move_mail"):
         if app_config is None:
@@ -3012,13 +3331,19 @@ def handle_http_post(app_config: Config, mailbox_factory, path: str, payload: di
         return 200, move_mail(app_config, payload, mailbox_factory)
     if parts == ["calendar", "events"]:
         return 200, create_event(
-            app_config, payload, calendar_factory=calendar_factory)
+            app_config, payload, calendar_factory=calendar_factory,
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
     if parts == ["calendar", "events", "update"]:
         return 200, update_event(
-            app_config, payload, calendar_factory=calendar_factory)
+            app_config, payload, calendar_factory=calendar_factory,
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
     if parts == ["calendar", "events", "delete"]:
         return 200, delete_event(
-            app_config, payload, calendar_factory=calendar_factory)
+            app_config, payload, calendar_factory=calendar_factory,
+            mailbox_factory=mailbox_factory, smtp_factory=smtp_factory,
+            limiter=limiter)
     return 404, {"error": "not_found"}
 
 

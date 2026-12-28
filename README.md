@@ -134,9 +134,14 @@ Tider anges i ISO 8601. Utan tidszon tolkas de som
 Europe/Stockholm, och svaren ges i Europe/Stockholm.
 Återkommande händelser expanderas till förekomster i intervallet,
 med samma väggklocka över sommartidsbyten. Deltagare skrivs in i
-händelsen, men agentmejl skickar ingen inbjudan via mejl; om
-kalenderservern själv skickar inbjudningar beror på webbhotellet
-och är inte verifierat för one.com.
+händelsen och får dessutom en riktig inbjudan via mejl från
+brevlådans adress (kalenderinbjudan med samma UID, så mottagarens
+kalenderprogram visar Tacka ja/nej) — vid bokning och när
+deltagarna ändras; vid borttagning skickas en avbokning.
+Inbjudningar går genom samma sändspärr som vanlig mejl
+(`AGENTMEJL_ALLOW_SEND`/`MAILBOX_N_ALLOW_SEND`): är skickande
+avstängt skapas händelsen ändå, och svaret säger att ingen
+inbjudan skickades.
 
 4. Skapa en API-nyckel och lägg in den som `AGENTMEJL_API_KEY`:
 
